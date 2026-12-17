@@ -5,6 +5,7 @@ import { logger } from '../config/logger.js';
 import { buildHumanizePrompt } from '../i18n/persona.js';
 import { PT_SIGNAL_WORDS, EN_SIGNAL_WORDS } from '../utils/greeting.js';
 import { getHumanized, saveHumanized, getLastMessage, getCustomerName } from './session.service.js';
+import { isAiBudgetAvailable, recordAiUsage } from './aiUsage.service.js';
 
 
 const anthropic = new Anthropic({
@@ -333,6 +334,11 @@ export async function humanize(text: string, opts: HumanizeOptions): Promise<str
 
     const instruction = `Rewrite this message in ${opts.locale === 'pt' ? 'PORTUGUESE' : 'ENGLISH'}:`;
 
+    if (!(await isAiBudgetAvailable())) {
+      logOutcome('default', 'budget-cap', text, text, opts);
+      return text;
+    }
+
     const response = await anthropic.messages.create({
       model: HUMANIZE_MODEL,
       max_tokens: 512,
@@ -343,6 +349,13 @@ export async function humanize(text: string, opts: HumanizeOptions): Promise<str
           ? `${context}\n\n${instruction}\n${text}`
           : `${instruction}\n${text}`,
       }],
+    });
+
+    void recordAiUsage({
+      phone: opts.phone,
+      model: HUMANIZE_MODEL,
+      callType: 'humanize',
+      usage: response.usage,
     });
 
     const raw = response.content[0].type === 'text' ? response.content[0].text : '';

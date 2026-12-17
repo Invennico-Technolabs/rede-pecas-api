@@ -40,6 +40,10 @@ const includeAdmins = process.argv.includes('--all');
 const skipConfirm = process.argv.includes('--yes') || process.argv.includes('-y');
 
 const TABLES = [
+  'messages',
+  'conversations',
+  'ai_usage_logs',
+  'ai_budget_alerts',
   'orders',
   'vehicles',
   'nhtsa_vehicles',

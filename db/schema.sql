@@ -878,6 +878,68 @@ ALTER TABLE products DROP CONSTRAINT IF EXISTS products_subcategory_fkey;
 ALTER TABLE products DROP CONSTRAINT IF EXISTS products_service_category_fkey;
 ALTER TABLE products DROP CONSTRAINT IF EXISTS products_product_type_fkey;
 ALTER TABLE services DROP CONSTRAINT IF EXISTS services_service_category_fkey;
+
+-- ============================================================
+-- CONVERSATIONS & MESSAGES — user-wise conversation persistence
+-- for WhatsApp AI context and Phase 2 admin history viewer.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS conversations (
+  id              SERIAL PRIMARY KEY,
+  customer_phone  TEXT NOT NULL REFERENCES customers(phone) ON DELETE CASCADE,
+  channel         TEXT NOT NULL DEFAULT 'whatsapp',
+  status          TEXT NOT NULL DEFAULT 'active',
+  started_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_message_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  metadata        JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+
+CREATE INDEX IF NOT EXISTS idx_conversations_phone_last
+  ON conversations (customer_phone, last_message_at DESC);
+
+CREATE TABLE IF NOT EXISTS messages (
+  id              BIGSERIAL PRIMARY KEY,
+  conversation_id INT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  customer_phone  TEXT NOT NULL REFERENCES customers(phone) ON DELETE CASCADE,
+  direction       TEXT NOT NULL CHECK (direction IN ('in', 'out')),
+  sender_type     TEXT NOT NULL CHECK (sender_type IN ('customer', 'ai', 'system')),
+  content         TEXT NOT NULL,
+  media_type      TEXT,
+  media_id        TEXT,
+  tool_calls      JSONB,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_conversation_id ON messages (conversation_id, id);
+CREATE INDEX IF NOT EXISTS idx_messages_phone_created ON messages (customer_phone, created_at DESC);
+
+-- ============================================================
+-- AI USAGE & BUDGET TRACKING — enforces the USD 30/month cap,
+-- records per-call token consumption, and deduplicates threshold alerts.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS ai_usage_logs (
+  id                    BIGSERIAL PRIMARY KEY,
+  customer_phone        TEXT REFERENCES customers(phone) ON DELETE SET NULL,
+  model                 TEXT NOT NULL,
+  call_type             TEXT NOT NULL,
+  input_tokens          INT NOT NULL DEFAULT 0,
+  output_tokens         INT NOT NULL DEFAULT 0,
+  cache_read_tokens     INT NOT NULL DEFAULT 0,
+  cache_creation_tokens INT NOT NULL DEFAULT 0,
+  estimated_cost_usd    NUMERIC(10,6) NOT NULL DEFAULT 0,
+  created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ai_usage_logs_created_at ON ai_usage_logs (created_at);
+
+CREATE TABLE IF NOT EXISTS ai_budget_alerts (
+  id            SERIAL PRIMARY KEY,
+  month_key     TEXT NOT NULL,
+  threshold_pct INT NOT NULL,
+  spend_usd     NUMERIC(10,4) NOT NULL,
+  budget_usd    NUMERIC(10,2) NOT NULL,
+  sent_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (month_key, threshold_pct)
+);
 ALTER TABLE orders DROP CONSTRAINT IF EXISTS orders_part_type_fkey;
 DROP TABLE IF EXISTS product_subcategories;
 DROP TABLE IF EXISTS product_types;

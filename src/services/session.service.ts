@@ -15,6 +15,8 @@ import {
   deleteKey,
   deleteByPrefix,
 } from './cache.service.js';
+import { logCustomerMessage } from '../models/conversation.model.js';
+import { logger } from '../config/logger.js';
 
 // Re-exported so existing `import { redisReady } from './session.service.js'`
 // call sites keep working — the client itself now lives in cache.service.ts.
@@ -767,12 +769,26 @@ export async function appendChatMessage(phone: string, direction: 'in' | 'out', 
   // -2 = key missing, -1 = no TTL (shouldn't happen) — either way, start a fresh window.
   if ((await getTTL(key)) < 0) {
     await setJSON(key, [entry], CHAT_LOG_TTL);
-    return;
+  } else {
+    const messages = (await getJSON<ChatLogEntry[]>(key)) ?? [];
+    messages.push(entry);
+    await setStringKeepTTL(key, JSON.stringify(messages), CHAT_LOG_TTL);
   }
 
-  const messages = (await getJSON<ChatLogEntry[]>(key)) ?? [];
-  messages.push(entry);
-  await setStringKeepTTL(key, JSON.stringify(messages), CHAT_LOG_TTL);
+  // Mirror to PostgreSQL for durable user-wise conversation history.
+  try {
+    await logCustomerMessage({
+      phone,
+      direction,
+      senderType: direction === 'in' ? 'customer' : 'ai',
+      content: text,
+    });
+  } catch (err: any) {
+    // Ignore FK error if this is a brand-new customer before getOrCreateCustomer runs.
+    if (err?.code !== '23503') {
+      logger.warn(`[SESSION] Failed to persist chat message to DB for ${phone}`, err);
+    }
+  }
 }
 
 /**

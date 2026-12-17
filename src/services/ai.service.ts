@@ -1,6 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { config } from "../config/config.js";
 import { logger } from "../config/logger.js";
+import { isAiBudgetAvailable, recordAiUsage } from "./aiUsage.service.js";
 
 const anthropic = new Anthropic({ apiKey: config.anthropic.apiKey });
 
@@ -51,6 +52,11 @@ function normalizeVisionData(parsed: Record<string, unknown>): VisionData {
  */
 export async function extractDataWithClaudeVision(imageBase64: string): Promise<VisionData | null> {
   try {
+    if (!(await isAiBudgetAvailable())) {
+      logger.warn('[AI] Monthly budget reached; skipping Vision document extraction.');
+      return null;
+    }
+
     const response = await anthropic.messages.create({
       model: VISION_MODEL,
       max_tokens: 1024,
@@ -131,6 +137,8 @@ IMPORTANT RULES:
 
     const text = response.content[0].type === 'text' ? response.content[0].text.trim() : '';
 
+    void recordAiUsage({ model: VISION_MODEL, callType: 'vision_vehicle_doc', usage: response.usage });
+
     try {
       const parsed = JSON.parse(text.replace(/```json|```/g, "").trim());
       if (!parsed.document) return null;
@@ -162,6 +170,11 @@ export async function extractPaymentProofData(
   mediaType: 'image' | 'document'
 ): Promise<PaymentProofData | null> {
   try {
+    if (!(await isAiBudgetAvailable())) {
+      logger.warn('[AI] Monthly budget reached; skipping Vision document extraction.');
+      return null;
+    }
+
     const response = await anthropic.messages.create({
       model: VISION_MODEL,
       max_tokens: 512,
@@ -211,6 +224,8 @@ IMPORTANT RULES:
 
     const text = response.content[0].type === 'text' ? response.content[0].text.trim() : '';
 
+    void recordAiUsage({ model: VISION_MODEL, callType: 'vision_vehicle_doc', usage: response.usage });
+
     try {
       return JSON.parse(text.replace(/```json|```/g, "").trim()) as PaymentProofData;
     } catch {
@@ -239,6 +254,11 @@ IMPORTANT RULES:
  */
 export async function extractProductNames(customerText: string): Promise<string[] | null> {
   try {
+    if (!(await isAiBudgetAvailable())) {
+      logger.warn('[AI] Monthly budget reached; skipping extraction call.');
+      return null;
+    }
+
     const response = await anthropic.messages.create({
       model: EXTRACTION_MODEL,
       max_tokens: 300,
@@ -262,6 +282,8 @@ Respond ONLY with valid JSON, no additional text:
     });
 
     const text = response.content[0].type === 'text' ? response.content[0].text.trim() : '';
+
+    void recordAiUsage({ model: VISION_MODEL, callType: 'vision_vehicle_doc', usage: response.usage });
 
     try {
       const parsed = JSON.parse(text.replace(/```json|```/g, "").trim());
@@ -300,6 +322,11 @@ export interface ExtractedVehicleDetails {
  */
 export async function extractVehicleDetails(customerText: string): Promise<ExtractedVehicleDetails | null> {
   try {
+    if (!(await isAiBudgetAvailable())) {
+      logger.warn('[AI] Monthly budget reached; skipping extraction call.');
+      return null;
+    }
+
     const response = await anthropic.messages.create({
       model: EXTRACTION_MODEL,
       max_tokens: 150,
@@ -321,6 +348,8 @@ Respond ONLY with valid JSON, no additional text:
     });
 
     const text = response.content[0].type === 'text' ? response.content[0].text.trim() : '';
+
+    void recordAiUsage({ model: VISION_MODEL, callType: 'vision_vehicle_doc', usage: response.usage });
 
     try {
       const parsed = JSON.parse(text.replace(/```json|```/g, "").trim());

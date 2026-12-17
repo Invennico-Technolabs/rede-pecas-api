@@ -1,6 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { config } from "../config/config.js";
 import { logger } from "../config/logger.js";
+import { isAiBudgetAvailable, recordAiUsage } from "./aiUsage.service.js";
 import { updateCustomer } from "../models/customer.model.js";
 import { updateManualCollection } from "../models/vehicle.model.js";
 
@@ -58,6 +59,10 @@ export async function validateFreeText(kind: FreeTextFieldKind, value: string, c
   const prompt = FIELD_PROMPTS[kind](value, context);
 
   try {
+    if (!(await isAiBudgetAvailable())) {
+      return { valid: true };
+    }
+
     const response = await anthropic.messages.create({
       model: VALIDATION_MODEL,
       max_tokens: 200,
@@ -66,6 +71,12 @@ export async function validateFreeText(kind: FreeTextFieldKind, value: string, c
         content: `${prompt}\n\nRespond ONLY with valid JSON, no additional text:\n` +
           `{"valid": true or false, "reason": "short one-sentence reason in Portuguese if invalid, otherwise null"}`,
       }],
+    });
+
+    void recordAiUsage({
+      model: VALIDATION_MODEL,
+      callType: `validate_${kind}`,
+      usage: response.usage,
     });
 
     const text = response.content[0].type === 'text' ? response.content[0].text.trim() : '';

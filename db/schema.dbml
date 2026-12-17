@@ -289,3 +289,65 @@ Table customer_documents {
 
   Note: 'Durable local copy of every customer-submitted or generated file, so the app never has to re-hit Meta Graph API (whose media URLs expire after ~30 days) to re-read a file it already has'
 }
+
+Table conversations {
+  id serial [pk]
+  customer_phone text [not null, ref: > customers.phone]
+  channel text [not null, default: 'whatsapp']
+  status text [not null, default: 'active']
+  started_at timestamptz [not null, default: `NOW()`]
+  last_message_at timestamptz [not null, default: `NOW()`]
+  metadata jsonb [not null, default: `'{}'`]
+
+  indexes {
+    (customer_phone, last_message_at)
+  }
+}
+
+Table messages {
+  id bigserial [pk]
+  conversation_id int [not null, ref: > conversations.id]
+  customer_phone text [not null, ref: > customers.phone]
+  direction text [not null, note: 'in | out']
+  sender_type text [not null, note: 'customer | ai | system']
+  content text [not null]
+  media_type text
+  media_id text
+  tool_calls jsonb
+  created_at timestamptz [not null, default: `NOW()`]
+
+  indexes {
+    (conversation_id, id)
+    (customer_phone, created_at)
+  }
+}
+
+Table ai_usage_logs {
+  id bigserial [pk]
+  customer_phone text [ref: > customers.phone]
+  model text [not null]
+  call_type text [not null]
+  input_tokens int [not null, default: 0]
+  output_tokens int [not null, default: 0]
+  cache_read_tokens int [not null, default: 0]
+  cache_creation_tokens int [not null, default: 0]
+  estimated_cost_usd numeric(10,6) [not null, default: 0]
+  created_at timestamptz [not null, default: `NOW()`]
+
+  indexes {
+    created_at
+  }
+}
+
+Table ai_budget_alerts {
+  id serial [pk]
+  month_key text [not null]
+  threshold_pct int [not null]
+  spend_usd numeric(10,4) [not null]
+  budget_usd numeric(10,2) [not null]
+  sent_at timestamptz [not null, default: `NOW()`]
+
+  indexes {
+    (month_key, threshold_pct) [unique]
+  }
+}

@@ -41,7 +41,12 @@ export const config = {
     url: process.env.REDIS_URL || 'redis://localhost:6379'
   },
   anthropic: {
-    apiKey: process.env.ANTHROPIC_API_KEY
+    apiKey: process.env.ANTHROPIC_API_KEY,
+    monthlyBudgetUsd: parseFloat(process.env.AI_MONTHLY_BUDGET_USD || '30'),
+    alertThresholds: (process.env.AI_ALERT_THRESHOLDS || '80,90,100')
+      .split(',')
+      .map((s) => parseInt(s.trim(), 10))
+      .filter((n) => Number.isFinite(n) && n > 0 && n <= 100),
   },
   claudeMessage: {
     enabled: process.env.CLAUDE_MESSAGE_ENABLED === 'true'
