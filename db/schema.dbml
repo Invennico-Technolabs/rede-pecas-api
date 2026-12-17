@@ -113,6 +113,7 @@ Table services {
   available_at_home boolean [not null, default: false]
   base_travel_fee numeric(12,2)
   logistics_fee_notes text
+  image_url text
   active boolean [default: true]
   created_at timestamptz [default: `NOW()`]
   updated_at timestamptz [default: `NOW()`]

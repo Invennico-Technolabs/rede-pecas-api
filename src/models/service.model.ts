@@ -29,6 +29,7 @@ export interface Service {
   available_at_home: boolean;
   base_travel_fee?: number | null;
   logistics_fee_notes?: string | null;
+  image_url?: string | null;
   active?: boolean;
 }
 
@@ -48,6 +49,7 @@ export interface ImportServiceItem {
   availableAtHome: boolean;
   baseTravelFee?: number;
   logisticsFeeNotes?: string;
+  imageUrl?: string;
 }
 
 /**
@@ -150,8 +152,8 @@ export async function importServicesBatch(
     for (const [providerId, providerItems] of byProvider) {
       for (const item of providerItems) {
         const result = await client.query(
-          `INSERT INTO services (provider_id, service_name, service_category, service_base_price, service_duration_h, available_at_home, base_travel_fee, logistics_fee_notes, active, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true, NOW())
+          `INSERT INTO services (provider_id, service_name, service_category, service_base_price, service_duration_h, available_at_home, base_travel_fee, logistics_fee_notes, image_url, active, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, NOW())
            ON CONFLICT (provider_id, service_name)
            DO UPDATE SET
              service_category = EXCLUDED.service_category,
@@ -160,6 +162,7 @@ export async function importServicesBatch(
              available_at_home = EXCLUDED.available_at_home,
              base_travel_fee = EXCLUDED.base_travel_fee,
              logistics_fee_notes = EXCLUDED.logistics_fee_notes,
+             image_url = COALESCE(EXCLUDED.image_url, services.image_url),
              active = true,
              updated_at = NOW()
            RETURNING (xmax = 0) AS was_inserted`,
@@ -172,6 +175,7 @@ export async function importServicesBatch(
             item.availableAtHome,
             item.baseTravelFee ?? null,
             item.logisticsFeeNotes ?? null,
+            item.imageUrl ?? null,
           ]
         );
 
@@ -201,6 +205,7 @@ const SERVICE_SELECT = `
     sv.available_at_home,
     sv.base_travel_fee,
     sv.logistics_fee_notes,
+    sv.image_url,
     sv.active,
     sp.name AS provider_name,
     sp.address AS provider_address,

@@ -422,12 +422,15 @@ CREATE TABLE IF NOT EXISTS services (
   available_at_home     BOOLEAN NOT NULL DEFAULT false,
   base_travel_fee       NUMERIC(12,2),
   logistics_fee_notes   TEXT,
+  image_url             TEXT,
   active                BOOLEAN DEFAULT true,
   created_at            TIMESTAMPTZ DEFAULT NOW(),
   updated_at            TIMESTAMPTZ DEFAULT NOW(),
 
   UNIQUE (provider_id, service_name)
 );
+
+ALTER TABLE services ADD COLUMN IF NOT EXISTS image_url TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_services_provider ON services (provider_id);
 CREATE INDEX IF NOT EXISTS idx_services_category ON services (service_category);
