@@ -205,7 +205,7 @@ function validate(original: string, candidate: string, opts: HumanizeOptions): V
     return { ok: false, reason: `wrong-language (detected ${detectedLocale}, expected ${opts.locale})` };
   }
 
-  if (opts.locale === 'en' && PT_ONLY_CHARS.test(stripNeutralSegments(out))) {
+  if (opts.locale === 'en' && PT_ONLY_CHARS.test(stripNeutralSegments(out).replace(/\b(?:rede\s+)?peças\b/gi, ''))) {
     return { ok: false, reason: 'pt-characters-in-english-output' };
   }
 

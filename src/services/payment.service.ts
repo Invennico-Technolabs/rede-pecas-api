@@ -1,6 +1,6 @@
 import { db } from '../config/db.js';
 import { logger } from '../config/logger.js';
-import { sendWhatsAppMessage, sendWhatsAppButtons, downloadWhatsAppMedia } from './whatsapp.service.js';
+import { sendWhatsAppMessage, downloadWhatsAppMedia, notifyAdminsWithTemplate } from './whatsapp.service.js';
 import { saveDocument } from './storage.service.js';
 import { sendReply, sendReplyButtons } from './reply.service.js';
 import { generateInvoicePDF, sendFinalInvoiceWhatsApp } from './pdf.service.js';
@@ -332,21 +332,20 @@ async function notifyAdminsPaymentProofReceived(
   customerName: string
 ): Promise<void> {
   const body = t.admin.paymentProofReceived(orderNumber, methodName, formatPrice(amount), customerName, customerPhone);
-  const admins = await getAllAdmins();
-
-  for (const admin of admins) {
-    try {
-      await sendWhatsAppButtons(
-        admin.phone,
-        body,
-        [t.admin.approvePaymentButtonLabel(), t.admin.rejectPaymentButtonLabel()],
-        [`admin_approve_payment_${orderNumber}`, `admin_reject_payment_${orderNumber}`],
-        { type: mediaType, id: mediaId }
-      );
-    } catch (error: any) {
-      logger.error(`Error forwarding payment proof for order ${orderNumber} to admin ${admin.phone}: ${error.message}`);
-    }
-  }
+  await notifyAdminsWithTemplate(
+    {
+      templateName: 'admin_payment_proof_review',
+      headerMedia: { type: mediaType, id: mediaId },
+      bodyParams: [orderNumber, methodName, formatPrice(amount), `${customerName} (${customerPhone})`],
+      buttonPayloads: [`admin_approve_payment_${orderNumber}`, `admin_reject_payment_${orderNumber}`],
+      fallbackText: body,
+      fallbackButtons: {
+        titles: [t.admin.approvePaymentButtonLabel(), t.admin.rejectPaymentButtonLabel()],
+        ids: [`admin_approve_payment_${orderNumber}`, `admin_reject_payment_${orderNumber}`],
+      },
+    },
+    `payment proof ${orderNumber}`
+  );
 }
 
 /**
@@ -481,14 +480,14 @@ async function notifyAgentInPersonPayment(
     address
   );
 
-  const admins = await getAllAdmins();
-  for (const admin of admins) {
-    try {
-      await sendWhatsAppMessage(admin.phone, body);
-    } catch (error: any) {
-      logger.error(`Error notifying admin ${admin.phone} about in-person payment for order ${orderNumber}: ${error.message}`);
-    }
-  }
+  await notifyAdminsWithTemplate(
+    {
+      templateName: 'admin_general_alert',
+      bodyParams: ['In-Person Payment Requested', orderNumber, `${method.name} · ${formatPrice(amount)} · ${customerName} (${customerPhone})`],
+      fallbackText: body,
+    },
+    `in-person payment ${orderNumber}`
+  );
 }
 
 /**

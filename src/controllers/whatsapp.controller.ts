@@ -8,13 +8,16 @@ import * as orderStatusService from '../services/orderStatus.service.js';
 import * as paymentService from '../services/payment.service.js';
 import * as sessionService from '../services/session.service.js';
 import { sendReply, sendReplyButtons } from '../services/reply.service.js';
-import { sendWhatsAppButtons, sendTypingIndicator, sendWhatsAppMessage } from '../services/whatsapp.service.js';
+import { sendWhatsAppButtons, sendTypingIndicator, sendWhatsAppMessage, notifyAdminsWithTemplate } from '../services/whatsapp.service.js';
 import { getAdminByPhone, getAllAdmins } from '../models/adminUser.model.js';
 import { config } from '../config/config.js';
 import { GREETING_PATTERN, isCourtesyMessage, isBareReply } from '../utils/greeting.js';
 import { extractProductNames } from '../services/ai.service.js';
+import { getProductById } from '../models/product.model.js';
+import { createOrder, generateOrderNumber } from '../models/order.model.js';
 import { extractBoldTerms } from '../services/humanize.service.js';
 import { runSerialized } from '../utils/keyedQueue.js';
+import { handleInboundWithSalesAgent } from '../services/salesAgent.service.js';
 
 const HUMAN_HANDOFF_PATTERN = /\b(atendente|humano|falar com (algu[eé]m|pessoa)|operador|suporte humano|human|agent|representative)\b/i;
 
@@ -132,24 +135,35 @@ async function processMessageFlow(
     await sessionService.saveLastMessage(phone, customerText);
   }
 
-  const chatLogText = customerText || (mediaId ? `[${mediaType}]` : null);
+  const customer = await customerService.getOrCreateCustomer(phone);
+  if (!customer) return;
+
+  const chatLogText =
+    customerText ||
+    (location
+      ? `[Location: ${location.latitude}, ${location.longitude}${location.name ? ` (${location.name})` : ''}${location.address ? ` - ${location.address}` : ''}]`
+      : mediaId
+        ? `[${mediaType}]`
+        : null);
   if (chatLogText) {
     await sessionService.appendChatMessage(phone, 'in', chatLogText);
   }
-
-  const customer = await customerService.getOrCreateCustomer(phone);
-  if (!customer) return;
 
   const messages = await customerService.resolveMessages(phone);
 
   if (customer.active === false) {
     await sendReply(phone, messages.common.accountInactive());
     if (await sessionService.claimInactiveCustomerAlert(phone)) {
-      const admins = await getAllAdmins();
       const custName = customer.name || 'Cliente';
-      for (const admin of admins) {
-        await sendWhatsAppMessage(admin.phone, messages.admin.inactiveCustomerAttempt(custName, phone));
-      }
+      const alertText = messages.admin.inactiveCustomerAttempt(custName, phone);
+      await notifyAdminsWithTemplate(
+        {
+          templateName: 'admin_general_alert',
+          bodyParams: ['Inactive Customer Attempt', `${custName} (${phone})`, alertText],
+          fallbackText: alertText,
+        },
+        `inactive customer ${phone}`
+      );
     }
     return;
   }
@@ -165,6 +179,99 @@ async function processMessageFlow(
   if (buttonReplyId?.startsWith('order_status_')) {
     await orderStatusService.processOrderStatusButton(phone, buttonReplyId);
     return;
+  }
+
+  if (config.anthropic.salesAgentEnabled) {
+    if (buttonReplyId === customerService.SWITCH_LANGUAGE_ID || listReplyId === customerService.SWITCH_LANGUAGE_ID) {
+      await customerService.switchLanguage(phone, customer);
+      return;
+    }
+
+    const offerTapId = buttonReplyId?.startsWith('select_offer_')
+      ? buttonReplyId
+      : listReplyId?.startsWith('select_offer_')
+        ? listReplyId
+        : null;
+    if (offerTapId) {
+      const offerId = Number(offerTapId.replace('select_offer_', ''));
+      const product = Number.isInteger(offerId) ? await getProductById(offerId) : null;
+      if (product) {
+        const orderNumber = await generateOrderNumber();
+        await createOrder(orderNumber, phone, product, product.product_type ?? null, product.name);
+        await productService.requestStockConfirmation(phone, orderNumber);
+        await sessionService.markSessionActive(phone);
+        return;
+      }
+    }
+
+    if (mediaId) {
+      const awaitingProof = await paymentService.getPostPaymentOrder(phone);
+      if (awaitingProof && awaitingProof.status === 'awaiting_payment_proof') {
+        await paymentService.processPaymentProof(phone, mediaId, mediaType, customer.name || 'Cliente');
+      } else {
+        await vehicleService.processVehicleDocument(phone, mediaId);
+      }
+      return;
+    }
+
+    // Preserve deterministic post-stock-confirmation & payment flows (proforma PDF,
+    // location pin capture, payment buttons & admin notifications) when active.
+    if (location) {
+      const stage = await sessionService.getOrderProfileStage(phone);
+      if (stage && (await orderProfileService.processOrderProfileLocation(phone, location, stage))) {
+        await sessionService.markSessionActive(phone);
+        return;
+      }
+    }
+
+    const pendingShortcut = await sessionService.getPendingOrderProfileShortcut(phone);
+    if (pendingShortcut && customerText) {
+      const handled = await orderProfileService.processProfileShortcutReply(phone, buttonReplyId, pendingShortcut);
+      if (handled) {
+        await sessionService.markSessionActive(phone);
+        return;
+      }
+    }
+
+    const profileStage = await sessionService.getOrderProfileStage(phone);
+    if (profileStage && customerText) {
+      const handled = await orderProfileService.processOrderProfileStep(phone, customerText, buttonReplyId, profileStage);
+      if (handled) {
+        await sessionService.markSessionActive(phone);
+        return;
+      }
+    }
+
+    const pendingPay = await paymentService.getPendingPaymentOrder(phone);
+    if (pendingPay && customerText) {
+      const handled =
+        pendingPay.status === 'awaiting_bank_subtype'
+          ? await paymentService.processMethodSubtype(phone, customerText)
+          : await paymentService.processMethodChoice(phone, customerText);
+      if (handled) {
+        await sessionService.markSessionActive(phone);
+        return;
+      }
+    }
+
+    const tapContext =
+      buttonReplyId
+        ? `[Tapped button id="${buttonReplyId}" title="${customerText || ''}"]`
+        : listReplyId
+          ? `[Selected list item id="${listReplyId}" title="${customerText || ''}"]`
+          : null;
+
+    const agentInput =
+      tapContext ||
+      customerText ||
+      (location
+        ? `Shared location: ${location.name || ''} ${location.address || ''} (${location.latitude}, ${location.longitude})`.trim()
+        : null);
+
+    if (agentInput && (await handleInboundWithSalesAgent(phone, agentInput))) {
+      await sessionService.markSessionActive(phone);
+      return;
+    }
   }
 
   const freshSession = await sessionService.isNewSession(phone);
@@ -521,6 +628,9 @@ async function processMessageFlow(
     ? extractedProductNames
     : isBareReply(customerText) ? [] : await extractProductNames(customerText);
   if (productNames && productNames.length === 0) {
+    if (await handleInboundWithSalesAgent(phone, customerText)) {
+      return;
+    }
     logger.info(`[PRODUCT SEARCH] ${phone} message isn't a part request ("${customerText}") — not searching.`);
     const notAPartRequest = messages.agent.notAPartRequest();
     await sendReply(phone, notAPartRequest, { preserve: extractBoldTerms(notAPartRequest) });

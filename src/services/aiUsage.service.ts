@@ -7,9 +7,8 @@ import {
   getMonthlyUsageBreakdown,
   insertAiUsageLog,
 } from '../models/aiUsage.model.js';
-import { getAllAdmins } from '../models/adminUser.model.js';
 import { createAlert } from '../models/alert.model.js';
-import { sendWhatsAppMessage } from './whatsapp.service.js';
+import { notifyAdminsWithTemplate } from './whatsapp.service.js';
 
 export interface AnthropicTokenUsage {
   input_tokens?: number;
@@ -112,8 +111,14 @@ export async function recordAiUsage(params: {
         : `⚠️ AI monthly usage reached ${threshold}% (${spendUsd.toFixed(2)} / ${budgetUsd.toFixed(2)} USD for ${monthKey}).`;
 
       await createAlert('ai_budget_alert', null, alertMsg);
-      const admins = await getAllAdmins();
-      await Promise.allSettled(admins.map((a) => sendWhatsAppMessage(a.phone, alertMsg)));
+      await notifyAdminsWithTemplate(
+        {
+          templateName: 'admin_general_alert',
+          bodyParams: ['AI Budget Alert', `${threshold}% (${monthKey})`, alertMsg],
+          fallbackText: alertMsg,
+        },
+        'AI budget alert'
+      );
     }
   } catch (err) {
     logger.error('[AI USAGE] Failed to record AI usage', err);

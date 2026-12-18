@@ -40,7 +40,7 @@ import { getCustomerVehicles } from '../models/vehicle.model.js';
 import { getCustomerByPhone } from '../models/customer.model.js';
 import { getAllAdmins } from '../models/adminUser.model.js';
 import { resolveMessages, resolveLocale } from './customer.service.js';
-import { sendWhatsAppMessage, sendWhatsAppButtons, sendWhatsAppImage } from './whatsapp.service.js';
+import { sendWhatsAppMessage, sendWhatsAppButtons, sendWhatsAppImage, notifyAdminsWithTemplate } from './whatsapp.service.js';
 import { createAlert } from '../models/alert.model.js';
 import { sendReply, sendReplyButtons, sendReplyList } from './reply.service.js';
 import { extractBoldTerms } from './humanize.service.js';
@@ -586,30 +586,33 @@ async function notifyAdminsStockConfirmationNeeded(orderNumber: string): Promise
   const customerName = customer?.name?.split(' ')[0] || 'Cliente';
   const total = Number(order.unit_price) + Number(order.service_price || 0);
 
-  const admins = await getAllAdmins();
-  logger.debug(`[ADMIN STOCK] Notifying ${admins.length} admin(s) about order ${orderNumber} (${order.product_name})`);
+  const body = t.admin.stockConfirmationNeeded(
+    orderNumber,
+    order.product_name,
+    order.reference,
+    order.supplier_name,
+    formatPrice(total),
+    customerName,
+    order.customer_phone
+  );
 
-  for (const admin of admins) {
-    try {
-      await sendWhatsAppButtons(
-        admin.phone,
-        t.admin.stockConfirmationNeeded(
-          orderNumber,
-          order.product_name,
-          order.reference,
-          order.supplier_name,
-          formatPrice(total),
-          customerName,
-          order.customer_phone
-        ),
-        [t.admin.confirmButtonLabel(), t.admin.unavailableButtonLabel()],
-        [`admin_confirm_${orderNumber}`, `admin_unavailable_${orderNumber}`]
-      );
-      logger.info(`[ADMIN STOCK] Sent stock-confirmation request for order ${orderNumber} to admin ${admin.phone}`);
-    } catch (error: any) {
-      logger.error(`[ADMIN STOCK] Error notifying admin ${admin.phone} about stock confirmation for order ${orderNumber}`, error);
-    }
-  }
+  await notifyAdminsWithTemplate(
+    {
+      templateName: 'admin_stock_confirmation',
+      bodyParams: [
+        orderNumber,
+        `${order.product_name} (${order.reference})`,
+        `${order.supplier_name} · ${formatPrice(total)} · ${customerName} (${order.customer_phone})`,
+      ],
+      buttonPayloads: [`admin_confirm_${orderNumber}`, `admin_unavailable_${orderNumber}`],
+      fallbackText: body,
+      fallbackButtons: {
+        titles: [t.admin.confirmButtonLabel(), t.admin.unavailableButtonLabel()],
+        ids: [`admin_confirm_${orderNumber}`, `admin_unavailable_${orderNumber}`],
+      },
+    },
+    `stock confirmation ${orderNumber}`
+  );
 }
 
 /**
@@ -621,27 +624,34 @@ async function notifyAdminsStockConfirmationNeeded(orderNumber: string): Promise
  * the exact same button/message shape for one item at a time.
  */
 async function notifyAdminsForItem(orderNumber: string, customerPhone: string, customerName: string, item: OrderItemEntry): Promise<void> {
-  const admins = await getAllAdmins();
-  for (const admin of admins) {
-    try {
-      await sendWhatsAppButtons(
-        admin.phone,
-        t.admin.stockConfirmationNeeded(
-          orderNumber,
-          item.productName,
-          item.reference,
-          item.supplierName,
-          formatPrice(item.unitPrice + (item.servicePrice || 0)),
-          customerName,
-          customerPhone
-        ),
-        [t.admin.confirmButtonLabel(), t.admin.unavailableButtonLabel()],
-        [`admin_item_confirm_${orderNumber}_${item.itemId}`, `admin_item_unavailable_${orderNumber}_${item.itemId}`]
-      );
-    } catch (error: any) {
-      logger.error(`[ADMIN STOCK][BASKET] Error notifying admin ${admin.phone} about item ${item.itemId} on order ${orderNumber}`, error);
-    }
-  }
+  const totalStr = formatPrice(item.unitPrice + (item.servicePrice || 0));
+  const body = t.admin.stockConfirmationNeeded(
+    orderNumber,
+    item.productName,
+    item.reference,
+    item.supplierName,
+    totalStr,
+    customerName,
+    customerPhone
+  );
+
+  await notifyAdminsWithTemplate(
+    {
+      templateName: 'admin_stock_confirmation',
+      bodyParams: [
+        orderNumber,
+        `${item.productName} (${item.reference})`,
+        `${item.supplierName} · ${totalStr} · ${customerName} (${customerPhone})`,
+      ],
+      buttonPayloads: [`admin_item_confirm_${orderNumber}_${item.itemId}`, `admin_item_unavailable_${orderNumber}_${item.itemId}`],
+      fallbackText: body,
+      fallbackButtons: {
+        titles: [t.admin.confirmButtonLabel(), t.admin.unavailableButtonLabel()],
+        ids: [`admin_item_confirm_${orderNumber}_${item.itemId}`, `admin_item_unavailable_${orderNumber}_${item.itemId}`],
+      },
+    },
+    `basket item ${item.itemId} on ${orderNumber}`
+  );
 }
 
 /**
@@ -1336,17 +1346,22 @@ export async function sendStockConfirmationAdminReminders(): Promise<void> {
   }
   for (const order of overdue) {
     try {
-      const admins = await getAllAdmins();
-      for (const admin of admins) {
-        await sendWhatsAppButtons(
-          admin.phone,
-          t.admin.reminderBody(order.customer_first_name, order.product_name, order.number),
-          [t.admin.confirmButtonLabel(), t.admin.unavailableButtonLabel()],
-          [`admin_confirm_${order.number}`, `admin_unavailable_${order.number}`]
-        );
-      }
+      const body = t.admin.reminderBody(order.customer_first_name, order.product_name, order.number);
+      await notifyAdminsWithTemplate(
+        {
+          templateName: 'admin_stock_confirmation',
+          bodyParams: [order.number, order.product_name, `Reminder · ${order.customer_first_name}`],
+          buttonPayloads: [`admin_confirm_${order.number}`, `admin_unavailable_${order.number}`],
+          fallbackText: body,
+          fallbackButtons: {
+            titles: [t.admin.confirmButtonLabel(), t.admin.unavailableButtonLabel()],
+            ids: [`admin_confirm_${order.number}`, `admin_unavailable_${order.number}`],
+          },
+        },
+        `5-min reminder ${order.number}`
+      );
       await markAdminReminderSent(order.number);
-      logger.info(`[ADMIN STOCK] Sent 5-min reminder for order ${order.number} to ${admins.length} admin(s)`);
+      logger.info(`[ADMIN STOCK] Sent 5-min reminder for order ${order.number}`);
     } catch (error: any) {
       logger.error(`[ADMIN STOCK] Error sending stock-confirmation admin reminder for order ${order.number}`, error);
     }
@@ -1488,17 +1503,21 @@ export async function submitSupplierInquiry(
   const detailsText = details.text?.trim() || (details.imageMediaId ? '📷 (photo attached)' : '—');
   const body = t.admin.supplierInquiry(customerName, phone, vehicleSummary, inquiry.query, detailsText);
 
-  for (const admin of await getAllAdmins()) {
-    try {
-      if (details.imageMediaId) {
-        await sendWhatsAppImage(admin.phone, details.imageMediaId, body);
-      } else {
-        await sendWhatsAppMessage(admin.phone, body);
-      }
-    } catch (error: any) {
-      logger.error(`Error notifying admin ${admin.phone} about supplier inquiry from ${phone}: ${error.message}`);
-    }
-  }
+  await notifyAdminsWithTemplate(
+    details.imageMediaId
+      ? {
+          templateName: 'admin_supplier_inquiry_media',
+          headerMedia: { type: 'image', id: details.imageMediaId },
+          bodyParams: [`${customerName} (${phone})`, vehicleSummary, `${inquiry.query} — ${detailsText}`],
+          fallbackText: body,
+        }
+      : {
+          templateName: 'admin_general_alert',
+          bodyParams: ['Supplier Inquiry', `${customerName} (${phone})`, `${vehicleSummary} · ${inquiry.query} — ${detailsText}`],
+          fallbackText: body,
+        },
+    `supplier inquiry from ${phone}`
+  );
   await createAlert('supplier_inquiry', null, body);
   logger.info(`[SUPPLIER INQUIRY] ${phone} asked the team to check "${inquiry.query}" (${details.imageMediaId ? 'photo' : 'text'})`);
 

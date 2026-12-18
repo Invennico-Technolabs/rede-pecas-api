@@ -42,6 +42,8 @@ export const config = {
   },
   anthropic: {
     apiKey: process.env.ANTHROPIC_API_KEY,
+    salesAgentEnabled: process.env.AI_SALES_AGENT_ENABLED !== 'false',
+    salesModel: process.env.AI_SALES_MODEL || 'claude-haiku-4-5-20251001',
     monthlyBudgetUsd: parseFloat(process.env.AI_MONTHLY_BUDGET_USD || '30'),
     alertThresholds: (process.env.AI_ALERT_THRESHOLDS || '80,90,100')
       .split(',')

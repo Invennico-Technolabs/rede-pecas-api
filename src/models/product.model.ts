@@ -182,6 +182,7 @@ export async function searchProductsInInventory({
       ps.delivery_time,
       p.service_category,
       p.product_type,
+      p.image_url,
       ps.supplier_id,
       s.name AS supplier,
       s.rating AS supplier_rating,
