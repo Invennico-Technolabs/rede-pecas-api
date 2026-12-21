@@ -49,6 +49,7 @@ import { generateProformaPDF, sendProformaWhatsApp } from './pdf.service.js';
 import { askPaymentMethod } from './payment.service.js';
 import { startOrderProfileCapture } from './orderProfile.service.js';
 import {
+  displayPart,
   savePendingOptions,
   clearPendingOptions,
   savePendingWaitlistOffer,
@@ -152,9 +153,11 @@ export async function searchAndRespond(phone: string, customerText: string, cust
   // processBasketProductSelection/advanceBasket below.
   await savePendingBasket(phone, { queue: [], items: [], partType, unmatched: [], currentQuery: customerText });
 
+  // The customer's own words for the part ("filtro de ar"), not the English search term.
+  const shown = await displayPart(phone, customerText);
   const body = vehicle
-    ? messages.agent.searchListBodyForVehicle(options.length, customerText, vehicle.make, vehicle.model, vehicle.year, customerName)
-    : messages.agent.searchListBody(options.length, customerText, customerName);
+    ? messages.agent.searchListBodyForVehicle(options.length, shown, vehicle.make, vehicle.model, vehicle.year, customerName)
+    : messages.agent.searchListBody(options.length, shown, customerName);
   await sendReplyList(phone, body, messages.agent.searchListButton(), buildProductListRows(options));
 }
 
@@ -165,7 +168,8 @@ export async function searchAndRespond(phone: string, customerText: string, cust
  */
 export async function startBasketSearch(phone: string, productNames: string[], customerName: string, partType: string = ''): Promise<void> {
   const messages = await resolveMessages(phone);
-  await sendReply(phone, messages.agent.basketRequestSummary(productNames, customerName));
+  const shownNames = await Promise.all(productNames.map((name) => displayPart(phone, name)));
+  await sendReply(phone, messages.agent.basketRequestSummary(shownNames, customerName));
   // Sent once for the whole basket — searchNextBasketItem deliberately
   // doesn't repeat it per item, since items after the first are searched
   // right after the customer's previous pick (or back-to-back when an item
@@ -208,11 +212,53 @@ export async function beginPartTypeChoice(
   customerName: string,
   // Already-extracted part phrases (the controller extracts before asking
   // which vehicle); undefined means "extract now".
-  extracted?: string[] | null
+  extracted?: string[] | null,
+  // Part type the customer already stated ("…in OEM"): skip the question
+  // and go straight to the results.
+  partType?: string | null
 ): Promise<void> {
   const productNames = extracted !== undefined ? extracted : await extractProductNames(customerText);
+  if (partType) {
+    await runPartSearch(phone, productNames, customerText, customerName, partType);
+    return;
+  }
   await savePendingPartTypeChoice(phone, { productNames, customerText, customerName });
   await sendPartTypePrompt(phone, productNames);
+}
+
+/**
+ * Runs the search for a part request once its part type is known: the
+ * one-part-at-a-time basket for 2+ parts, else a single search. Searches the
+ * extracted part phrase(s), not the raw message — search is all-words
+ * matching, so filler like "I need ... please" would otherwise fail every
+ * query; falls back to the raw text if extraction failed.
+ */
+export async function runPartSearch(
+  phone: string,
+  productNames: string[] | null | undefined,
+  customerText: string,
+  customerName: string,
+  partType: string
+): Promise<void> {
+  if (productNames && productNames.length > 1) {
+    await startBasketSearch(phone, productNames, customerName, partType);
+  } else {
+    await searchAndRespond(phone, productNames?.[0] ?? customerText, customerName, partType);
+  }
+}
+
+/**
+ * Reads a TYPED part type ("oem", "original", "aftermarket", "nova", "usada",
+ * "second hand"…) — no AI needed. Null when the text isn't one.
+ */
+function typedPartType(text: string | null): string | null {
+  const v = (text ?? '').toLowerCase().normalize('NFD').replace(/[^a-z ]/g, '').trim();
+  if (!v) return null;
+  if (/\b(oem|original|genuin[ao]?|de origem)\b/.test(v)) return 'OEM';
+  if (/\b(aftermarket|alternativ[ao]|compativel|compatible)\b/.test(v)) return 'Aftermarket';
+  if (/\b(usad[ao]s?|second hand|segunda mao|used)\b/.test(v)) return 'Second Hand';
+  if (/^(nov[ao]s?|new)$/.test(v)) return 'New';
+  return null;
 }
 
 /**
@@ -244,11 +290,13 @@ export async function sendPartTypePrompt(phone: string, productNames: string[] |
 export async function processPartTypeChoice(
   phone: string,
   listReplyId: string | null,
-  pending: PendingPartTypeChoice
+  pending: PendingPartTypeChoice,
+  customerText: string | null = null
 ): Promise<boolean> {
   const match = listReplyId?.match(/^part_type_(.+)$/);
   const rowId = match ? match[1] : null;
-  const partType = rowId ? PART_TYPE_ROW_TO_VALUE[rowId] : undefined;
+  // A tapped row, or the type typed out ("OEM", "usada") instead of tapping.
+  const partType = (rowId ? PART_TYPE_ROW_TO_VALUE[rowId] : undefined) ?? (listReplyId ? undefined : typedPartType(customerText) ?? undefined);
 
   if (!partType) {
     const messages = await resolveMessages(phone);
@@ -262,16 +310,7 @@ export async function processPartTypeChoice(
   }
 
   await clearPendingPartTypeChoice(phone);
-
-  if (pending.productNames && pending.productNames.length > 1) {
-    await startBasketSearch(phone, pending.productNames, pending.customerName, partType);
-  } else {
-    // Search the extracted part phrase, not the raw message — search is
-    // all-words matching, so filler like "I need ... please" would otherwise
-    // fail every query. Falls back to the raw text if extraction failed.
-    const part = pending.productNames?.[0] ?? pending.customerText;
-    await searchAndRespond(phone, part, pending.customerName, partType);
-  }
+  await runPartSearch(phone, pending.productNames, pending.customerText, pending.customerName, partType);
   return true;
 }
 
@@ -314,9 +353,10 @@ async function searchNextBasketItem(phone: string, customerName: string): Promis
   logger.info(`[PRODUCT SEARCH][BASKET] ${phone} found ${options.length} match(es) for "${part}": ${options.map(o => o.name).join(', ')}`);
   await savePendingOptions(phone, options);
 
+  const shown = await displayPart(phone, part);
   const body = vehicle
-    ? messages.agent.searchListBodyForVehicle(options.length, part, vehicle.make, vehicle.model, vehicle.year, customerName)
-    : messages.agent.searchListBody(options.length, part, customerName);
+    ? messages.agent.searchListBodyForVehicle(options.length, shown, vehicle.make, vehicle.model, vehicle.year, customerName)
+    : messages.agent.searchListBody(options.length, shown, customerName);
   await sendReplyList(phone, body, messages.agent.searchListButton(), buildProductListRows(options));
 }
 
@@ -483,10 +523,34 @@ function buildProductListRows(options: Product[]): { id: string; title: string; 
 
     return {
       id: `option_${i + 1}`,
-      title: truncate(item.name, 24),
+      title: productRowTitle(item),
       description: truncate(parts.join(' • '), 72),
     };
   });
+}
+
+const LIST_ROW_TITLE_MAX = 24;
+
+/**
+ * A list-row title (WhatsApp max 24 chars) that says WHAT the product is and
+ * still tells rows apart: the full name when it fits, else the start of the
+ * name + the reference ("Air Filter … 28113-L1000", "Oil Filter Afterma…
+ * Z452"). Plain truncation made rows that all read "Oil Filter Aftermarket
+ * …"; the reference alone hid whether a row was an air or a cabin filter.
+ */
+function productRowTitle(item: Product): string {
+  const name = item.name.trim();
+  if ([...name].length <= LIST_ROW_TITLE_MAX) return name;
+
+  const ref = (item.reference ?? '').trim();
+  const head = ref ? name.replace(ref, '').replace(/\s+/g, ' ').trim() : name;
+  const room = LIST_ROW_TITLE_MAX - [...ref].length - 1; // space before the reference
+  if (ref && room >= 6) {
+    const chars = [...head];
+    const shortHead = chars.length <= room ? head : chars.slice(0, room - 1).join('').trimEnd() + '…';
+    return `${shortHead} ${ref}`;
+  }
+  return truncate(name, LIST_ROW_TITLE_MAX);
 }
 
 /**
@@ -1025,7 +1089,7 @@ async function searchAlternativesForNextItem(orderNumber: string, phone: string)
     phone,
     // Name the part the way the customer asked for it, not the rejected
     // product's catalog name.
-    messages.agent.alternativesListBody(item.searchQuery || item.productName, options.length),
+    messages.agent.alternativesListBody(item.searchQuery ? await displayPart(phone, item.searchQuery) : item.productName, options.length),
     messages.agent.searchListButton(),
     buildAlternativeListRows(options, messages.agent.alternativeSkipOption())
   );
@@ -1267,7 +1331,7 @@ export async function processStockUnavailableChoice(
       phone,
       // Name the part the way the customer asked for it, not the rejected
       // product's catalog name.
-      messages.agent.searchListBody(options.length, searchQuery || offer.productName, customerName),
+      messages.agent.searchListBody(options.length, searchQuery ? await displayPart(phone, searchQuery) : offer.productName, customerName),
       messages.agent.searchListButton(),
       buildProductListRows(options)
     );
@@ -1541,7 +1605,7 @@ export async function processWaitlistOptIn(
   if (isYes) {
     await addToProductWaitlist(offer.productId, phone);
     await clearPendingWaitlistOffer(phone);
-    await sendReply(phone, messages.agent.waitlistConfirmed(offer.query ?? offer.productName));
+    await sendReply(phone, messages.agent.waitlistConfirmed(offer.query ? await displayPart(phone, offer.query) : offer.productName));
     if (await getPendingBasket(phone)) await advanceBasket(phone);
     return true;
   }

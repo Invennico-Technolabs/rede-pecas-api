@@ -104,15 +104,66 @@ export async function askVehicleChoiceForRequest(
   phone: string,
   customerText: string,
   customerName: string,
-  productNames: string[] | null
+  productNames: string[] | null,
+  partType: string | null = null
 ): Promise<boolean> {
   if (await getChosenVehicle(phone)) return false;
   const vehicles = await getCustomerVehicles(phone);
   if (!vehicles.length) return false;
 
-  await saveDeferredPartRequest(phone, { customerText, customerName, productNames });
+  await saveDeferredPartRequest(phone, { customerText, customerName, productNames, partType });
   await sendVehicleChoicePrompt(phone, vehicles);
   return true;
+}
+
+/**
+ * Carries on a part request that was held until the vehicle was known
+ * (picked from the list, or just registered): the part-type question, or
+ * straight to the results when the part type was already stated. False when
+ * nothing was waiting.
+ */
+export async function resumeDeferredPartRequest(phone: string): Promise<boolean> {
+  const deferred = await getDeferredPartRequest(phone);
+  if (!deferred) return false;
+  await clearDeferredPartRequest(phone);
+  await markPartPromptSent(phone);
+  await beginPartTypeChoice(phone, deferred.customerText, deferred.customerName, deferred.productNames, deferred.partType);
+  return true;
+}
+
+/**
+ * Registers a vehicle the customer described in free text ("tenho um VW
+ * Golf 2015", or inside a bigger message) through the same validated
+ * manual-entry steps as typing it field by field: whatever's missing or
+ * invalid is asked for, the engine-number step still runs (it's optional),
+ * and an engine code given in the same message completes it straight away.
+ * A held part request then resumes when the vehicle is saved.
+ */
+export async function startVehicleFromIntake(
+  phone: string,
+  vehicle: { make: string; model: string | null; year: string | null; engine: string | null },
+  customer: Customer
+): Promise<void> {
+  // The VIN/photo/manual buttons are no longer the open question.
+  await clearVehicleIdChoiceShown(phone);
+  const id = await startManualCollection(phone, 'awaiting_make');
+  const collection = { id, status: 'awaiting_make', make: null, model: null, year: null };
+  const engine = vehicle.engine && isPlausibleEngineNumber(vehicle.engine.toUpperCase()) ? vehicle.engine : null;
+
+  await applyManualVehicleCandidates(
+    phone,
+    collection,
+    { make: vehicle.make, model: vehicle.model, year: vehicle.year },
+    'make',
+    { skipEnginePrompt: !!engine }
+  );
+
+  if (engine) {
+    const active = await getActiveManualCollection(phone);
+    if (active?.status === 'awaiting_engine_number') {
+      await processManualCollectionStep(phone, active, engine, customer);
+    }
+  }
 }
 
 /**
@@ -136,13 +187,7 @@ export async function resolvePendingVehicleChoice(phone: string, reply: string):
   await clearPendingVehicleChoice(phone);
   await saveChosenVehicle(phone, chosen.id);
 
-  const deferred = await getDeferredPartRequest(phone);
-  if (deferred) {
-    await clearDeferredPartRequest(phone);
-    await markPartPromptSent(phone);
-    await beginPartTypeChoice(phone, deferred.customerText, deferred.customerName, deferred.productNames);
-    return true;
-  }
+  if (await resumeDeferredPartRequest(phone)) return true;
 
   await sendReplyButtons(
     phone,
@@ -451,7 +496,6 @@ async function processManualVehicleDetails(
   reply: string,
   stepField: ManualVehicleField
 ): Promise<boolean> {
-  const messages = await resolveMessages(phone);
   const extracted = await extractVehicleDetails(reply);
   const candidates: ManualVehicleDetails = {
     make: extracted?.make ?? null,
@@ -463,6 +507,25 @@ async function processManualVehicleDetails(
   // the missing one, rather than validating the whole reply as the make.
   if (!MANUAL_VEHICLE_FIELDS.some((field) => candidates[field])) candidates[stepField] = reply;
 
+  return applyManualVehicleCandidates(phone, collection, candidates, stepField);
+}
+
+/**
+ * Validates make/model/year candidates into a manual-entry collection (each
+ * in the context of the fields before it), saves what's valid and asks for
+ * the next missing field — the shared core of a typed manual-entry reply and
+ * of a vehicle the interpreter read out of a free-text message.
+ * `skipEnginePrompt`: don't ask for the engine number when that's next
+ * (the caller already has one to complete with).
+ */
+export async function applyManualVehicleCandidates(
+  phone: string,
+  collection: { id: number; make?: string | null; model?: string | null; year?: string | null },
+  candidates: ManualVehicleDetails,
+  stepField: ManualVehicleField,
+  opts: { skipEnginePrompt?: boolean } = {}
+): Promise<boolean> {
+  const messages = await resolveMessages(phone);
   const details: ManualVehicleDetails = {
     make: collection.make ?? null,
     model: collection.model ?? null,
@@ -486,6 +549,7 @@ async function processManualVehicleDetails(
     : !details.year ? 'awaiting_year'
     : 'awaiting_engine_number';
   await updateManualCollection(collection.id, { ...details, status: nextStatus });
+  if (nextStatus === 'awaiting_engine_number' && opts.skipEnginePrompt) return true;
 
   const prompt = nextStatus === 'awaiting_make' ? messages.manual.askMakePrompt()
     : nextStatus === 'awaiting_model' ? messages.manual.askModel(details.make!)
@@ -568,6 +632,9 @@ export async function processManualCollectionStep(
       await sendReplyButtons(phone, messages.manual.collectionComplete(summary), [messages.vehicleConfirm.addVehicleButton()]);
       await markPartPromptSent(phone);
     }
+    // A part request made before the vehicle was known ("…pastilhas para o
+    // meu Golf 2015") carries on now — not asked for again.
+    await resumeDeferredPartRequest(phone);
     return true;
   }
 

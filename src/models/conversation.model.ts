@@ -1,10 +1,23 @@
 import { db } from '../config/db.js';
 
+export type ConversationState =
+  | 'ONBOARDING'
+  | 'SEARCHING'
+  | 'SELECTING'
+  | 'AWAITING_STOCK'
+  | 'UNAVAILABLE'
+  | 'AWAITING_PAYMENT'
+  | 'VERIFYING'
+  | 'CONFIRMED'
+  | 'WAITLISTED';
+
 export interface Conversation {
   id: number;
   customer_phone: string;
   channel: string;
   status: string;
+  state: ConversationState;
+  state_data: Record<string, unknown>;
   started_at: Date;
   last_message_at: Date;
 }
@@ -30,22 +43,53 @@ export async function getOrCreateActiveConversation(
   channel = 'whatsapp'
 ): Promise<Conversation> {
   const existing = await db.query<Conversation>(
-    `SELECT id, customer_phone, channel, status, started_at, last_message_at
+    `SELECT id, customer_phone, channel, status, state, state_data, started_at, last_message_at
      FROM conversations
      WHERE customer_phone = $1 AND status = 'active'
      ORDER BY last_message_at DESC
      LIMIT 1`,
     [phone]
   );
-  if (existing.rows.length) return existing.rows[0];
+  if (existing.rows.length) {
+    return {
+      ...existing.rows[0],
+      state: (existing.rows[0].state || 'ONBOARDING') as ConversationState,
+      state_data: existing.rows[0].state_data ?? {},
+    };
+  }
 
   const inserted = await db.query<Conversation>(
-    `INSERT INTO conversations (customer_phone, channel, status)
-     VALUES ($1, $2, 'active')
-     RETURNING id, customer_phone, channel, status, started_at, last_message_at`,
+    `INSERT INTO conversations (customer_phone, channel, status, state, state_data)
+     VALUES ($1, $2, 'active', 'ONBOARDING', '{}'::jsonb)
+     RETURNING id, customer_phone, channel, status, state, state_data, started_at, last_message_at`,
     [phone, channel]
   );
   return inserted.rows[0];
+}
+
+/**
+ * Persists the orchestrator's current state and state_data JSONB on the active conversation.
+ */
+export async function updateConversationState(
+  conversationId: number,
+  state: ConversationState,
+  stateData?: Record<string, unknown>
+): Promise<void> {
+  if (stateData !== undefined) {
+    await db.query(
+      `UPDATE conversations
+       SET state = $2, state_data = $3::jsonb, last_message_at = NOW()
+       WHERE id = $1`,
+      [conversationId, state, JSON.stringify(stateData)]
+    );
+  } else {
+    await db.query(
+      `UPDATE conversations
+       SET state = $2, last_message_at = NOW()
+       WHERE id = $1`,
+      [conversationId, state]
+    );
+  }
 }
 
 /**

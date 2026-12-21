@@ -888,10 +888,15 @@ CREATE TABLE IF NOT EXISTS conversations (
   customer_phone  TEXT NOT NULL REFERENCES customers(phone) ON DELETE CASCADE,
   channel         TEXT NOT NULL DEFAULT 'whatsapp',
   status          TEXT NOT NULL DEFAULT 'active',
+  state           TEXT NOT NULL DEFAULT 'ONBOARDING',
+  state_data      JSONB NOT NULL DEFAULT '{}'::jsonb,
   started_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   last_message_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   metadata        JSONB NOT NULL DEFAULT '{}'::jsonb
 );
+
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS state TEXT NOT NULL DEFAULT 'ONBOARDING';
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS state_data JSONB NOT NULL DEFAULT '{}'::jsonb;
 
 CREATE INDEX IF NOT EXISTS idx_conversations_phone_last
   ON conversations (customer_phone, last_message_at DESC);
@@ -939,6 +944,30 @@ CREATE TABLE IF NOT EXISTS ai_budget_alerts (
   budget_usd    NUMERIC(10,2) NOT NULL,
   sent_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (month_key, threshold_pct)
+);
+
+-- AI controls managed from the admin panel's AI Settings (one row, id = 1).
+-- Created from the AI_* env defaults on first read (aiSettings.service.ts),
+-- then the panel is the source of truth — no deploy needed to change them.
+CREATE TABLE IF NOT EXISTS ai_settings (
+  id                  INT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  enabled             BOOLEAN NOT NULL DEFAULT true,
+  monthly_budget_usd  NUMERIC(10,2) NOT NULL DEFAULT 30,
+  alert_thresholds    INT[] NOT NULL DEFAULT '{80,90,100}',
+  model               TEXT NOT NULL DEFAULT 'claude-haiku-5-5',
+  updated_by          INT REFERENCES admin_users(id) ON DELETE SET NULL,
+  updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Anthropic prepaid credit balance, typed in by an admin from the Console's
+-- Billing page (Anthropic has no API for it). The latest row is the current
+-- reading; remaining credit = balance_usd minus what was billed since as_of.
+CREATE TABLE IF NOT EXISTS ai_credit_balances (
+  id           SERIAL PRIMARY KEY,
+  balance_usd  NUMERIC(10,2) NOT NULL,
+  as_of        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  set_by       INT REFERENCES admin_users(id) ON DELETE SET NULL,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE orders DROP CONSTRAINT IF EXISTS orders_part_type_fkey;
 DROP TABLE IF EXISTS product_subcategories;

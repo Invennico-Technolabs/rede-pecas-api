@@ -2,11 +2,11 @@ import Anthropic from "@anthropic-ai/sdk";
 import { config } from "../config/config.js";
 import { logger } from "../config/logger.js";
 import { isAiBudgetAvailable, recordAiUsage } from "./aiUsage.service.js";
+import { thinkingOff, responseText } from "../utils/claude.js";
+import { getAiSettings } from "./aiSettings.service.js";
 
 const anthropic = new Anthropic({ apiKey: config.anthropic.apiKey });
 
-const VISION_MODEL = "claude-haiku-4-5-20251001";
-const EXTRACTION_MODEL = "claude-haiku-4-5-20251001";
 
 export interface VisionData {
   document: boolean;
@@ -57,8 +57,10 @@ export async function extractDataWithClaudeVision(imageBase64: string): Promise<
       return null;
     }
 
+    const { model } = await getAiSettings();
     const response = await anthropic.messages.create({
-      model: VISION_MODEL,
+      model,
+      ...thinkingOff(model),
       max_tokens: 1024,
       messages: [{
         role: "user",
@@ -135,9 +137,9 @@ IMPORTANT RULES:
       }]
     });
 
-    const text = response.content[0].type === 'text' ? response.content[0].text.trim() : '';
+    const text = responseText(response.content).trim();
 
-    void recordAiUsage({ model: VISION_MODEL, callType: 'vision_vehicle_doc', usage: response.usage });
+    void recordAiUsage({ model, callType: 'vision_vehicle_doc', usage: response.usage });
 
     try {
       const parsed = JSON.parse(text.replace(/```json|```/g, "").trim());
@@ -175,8 +177,10 @@ export async function extractPaymentProofData(
       return null;
     }
 
+    const { model } = await getAiSettings();
     const response = await anthropic.messages.create({
-      model: VISION_MODEL,
+      model,
+      ...thinkingOff(model),
       max_tokens: 512,
       messages: [{
         role: "user",
@@ -222,9 +226,9 @@ IMPORTANT RULES:
       }]
     });
 
-    const text = response.content[0].type === 'text' ? response.content[0].text.trim() : '';
+    const text = responseText(response.content).trim();
 
-    void recordAiUsage({ model: VISION_MODEL, callType: 'vision_vehicle_doc', usage: response.usage });
+    void recordAiUsage({ model, callType: 'vision_payment_proof', usage: response.usage });
 
     try {
       return JSON.parse(text.replace(/```json|```/g, "").trim()) as PaymentProofData;
@@ -259,8 +263,10 @@ export async function extractProductNames(customerText: string): Promise<string[
       return null;
     }
 
+    const { model } = await getAiSettings();
     const response = await anthropic.messages.create({
-      model: EXTRACTION_MODEL,
+      model,
+      ...thinkingOff(model),
       max_tokens: 300,
       messages: [{
         role: "user",
@@ -281,9 +287,9 @@ Respond ONLY with valid JSON, no additional text:
       }],
     });
 
-    const text = response.content[0].type === 'text' ? response.content[0].text.trim() : '';
+    const text = responseText(response.content).trim();
 
-    void recordAiUsage({ model: VISION_MODEL, callType: 'vision_vehicle_doc', usage: response.usage });
+    void recordAiUsage({ model, callType: 'extract_products', usage: response.usage });
 
     try {
       const parsed = JSON.parse(text.replace(/```json|```/g, "").trim());
@@ -327,8 +333,10 @@ export async function extractVehicleDetails(customerText: string): Promise<Extra
       return null;
     }
 
+    const { model } = await getAiSettings();
     const response = await anthropic.messages.create({
-      model: EXTRACTION_MODEL,
+      model,
+      ...thinkingOff(model),
       max_tokens: 150,
       messages: [{
         role: "user",
@@ -347,9 +355,9 @@ Respond ONLY with valid JSON, no additional text:
       }],
     });
 
-    const text = response.content[0].type === 'text' ? response.content[0].text.trim() : '';
+    const text = responseText(response.content).trim();
 
-    void recordAiUsage({ model: VISION_MODEL, callType: 'vision_vehicle_doc', usage: response.usage });
+    void recordAiUsage({ model, callType: 'extract_vehicle', usage: response.usage });
 
     try {
       const parsed = JSON.parse(text.replace(/```json|```/g, "").trim());
@@ -364,6 +372,145 @@ Respond ONLY with valid JSON, no additional text:
     }
   } catch (error: any) {
     logger.error(`Claude vehicle-extraction error: ${error.message}`);
+    return null;
+  }
+}
+
+/** What a customer's typed message says, as structured data the step pipeline can act on. */
+export interface CustomerIntent {
+  /** The customer's own name, only if they stated it. */
+  name: string | null;
+  /** A vehicle they described (make at least), or null. */
+  vehicle: { make: string; model: string | null; year: string | null; engine: string | null } | null;
+  /** Index into the saved vehicles passed in, when they referred to one ("my Hyundai"). */
+  vehicleIndex: number | null;
+  /** Distinct parts requested, as ENGLISH catalog search terms (typos fixed). */
+  parts: string[];
+  /** Each part in the customer's own language/wording, same order as `parts` — for display only. */
+  partLabels: string[];
+  /** Part type, only if stated. */
+  partType: 'OEM' | 'Aftermarket' | 'New' | 'Second Hand' | null;
+  /** The question, when the message asks one instead of requesting something. */
+  question: string | null;
+}
+
+const PART_TYPES = ['OEM', 'Aftermarket', 'New', 'Second Hand'] as const;
+
+/**
+ * Guided AI's understanding step: reads one typed customer message into
+ * structured data — never decides what happens next. The step pipeline uses
+ * it to skip steps the customer already answered (name, vehicle, parts, part
+ * type) and to search the English catalog with the right terms. Returns null
+ * when AI is unavailable (off / budget reached / API error / malformed
+ * answer); callers then fall back to the plain step-by-step behaviour.
+ *
+ * `step` says what the bot is currently waiting for, so a bare reply is read
+ * correctly ("Marta" at the name step is a name; at the open step it isn't).
+ */
+export async function interpretCustomerMessage(
+  customerText: string,
+  context: {
+    step: 'name' | 'vehicle' | 'part_type' | 'open';
+    savedVehicles: { make: string; model: string | null; year: string | null }[];
+    phone?: string;
+  }
+): Promise<CustomerIntent | null> {
+  try {
+    if (!(await isAiBudgetAvailable())) return null;
+
+    const vehiclesList = context.savedVehicles.length
+      ? context.savedVehicles.map((v, i) => `${i}: ${[v.make, v.model, v.year].filter(Boolean).join(' ')}`).join('\n')
+      : '(none)';
+    const stepHint = {
+      name: 'The bot just asked the customer for their NAME.',
+      vehicle: 'The bot is waiting for the customer to identify their VEHICLE.',
+      part_type: 'The bot just asked which PART TYPE they want (OEM, Aftermarket, New, Second Hand).',
+      open: 'The bot is waiting for a part request or any other message.',
+    }[context.step];
+
+    const { model } = await getAiSettings();
+    const response = await anthropic.messages.create({
+      model,
+      ...thinkingOff(model),
+      max_tokens: 400,
+      messages: [{
+        role: 'user',
+        content: `You read WhatsApp messages sent to Rede Peças, an auto-parts store in Angola (customers write Portuguese or English, often informally, with typos). ${stepHint}
+
+Customer's saved vehicles:
+${vehiclesList}
+
+Customer message: "${customerText}"
+
+Extract ONLY what the message actually says — never guess or invent:
+- "name": the customer's own name if they state it ("sou o João", "my name is Ana", "chamo-me Rui"). At the NAME step, a reply that is just a plausible personal name counts. Proper capitalization, no titles. Otherwise null.
+- "vehicle": a vehicle they describe: {"make","model","year","engine"} (null for any part not stated; make must be present, else the whole field is null). Normalize brands ("vw" -> "Volkswagen", "merc" -> "Mercedes-Benz"). Engine = engine code/number if given.
+- "vehicle_index": if they refer to one of the saved vehicles (by make, model or both, e.g. "my hyundai", "o kia", "for the sonata"), its index number; else null. If the described vehicle IS a saved one, set vehicle_index and leave "vehicle" null.
+- "parts": each DISTINCT part/product requested, as the ENGLISH auto-parts catalog search term, spelling fixed (e.g. "pastilhas de travão" -> "brake pads", "pastilhas da frente" -> "front brake pads", "filtro de óleo" -> "oil filter", "amortecedor da frente" -> "front shock absorber", "correia de distribuição" -> "timing belt", "filtro do habitáculo"/"filtro de cabine" -> "cabin filter", "disco de travão" -> "brake disc", "vela" -> "spark plug"). A part reference/code (e.g. "W712/75") is kept as is. [] if none.
+- "part_labels": the same parts, in the same order, named the way the CUSTOMER would say them in their language with spelling fixed (e.g. "filtro de ar", "pastilhas de travão da frente"); for an English-speaking customer the same as "parts".
+- "part_type": "OEM" (original/genuine/de origem), "Aftermarket" (compatible/alternativa), "New" (nova/novo), "Second Hand" (usada/usado/segunda mão), or null if not stated or "any/qualquer".
+- "question": if the message asks a question rather than requesting something (e.g. "what is the difference between OEM and aftermarket?", "quanto tempo demora a entrega?"), the question itself; else null.
+
+Respond ONLY with valid JSON, no additional text:
+{"name": null, "vehicle": null, "vehicle_index": null, "parts": [], "part_labels": [], "part_type": null, "question": null}`,
+      }],
+    });
+
+    void recordAiUsage({ phone: context.phone ?? null, model, callType: 'interpret', usage: response.usage });
+
+    const text = responseText(response.content).trim();
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(text.replace(/```json|```/g, '').trim());
+    } catch {
+      logger.error(`Error parsing interpreter JSON: ${text}`);
+      return null;
+    }
+
+    // Strict validation: anything malformed is dropped, never trusted.
+    const str = (v: unknown, max = 80): string | null => {
+      const s = typeof v === 'string' ? v.trim() : '';
+      return s && s.length <= max ? s : null;
+    };
+    const rawVehicle = parsed.vehicle as Record<string, unknown> | null | undefined;
+    const make = rawVehicle && typeof rawVehicle === 'object' ? str(rawVehicle.make, 40) : null;
+    const year = rawVehicle && typeof rawVehicle === 'object' ? str(String(rawVehicle.year ?? ''), 4) : null;
+    const index = Number.isInteger(parsed.vehicle_index) ? Number(parsed.vehicle_index) : null;
+    const partType = PART_TYPES.find((t) => t === parsed.part_type) ?? null;
+
+    const parts = Array.isArray(parsed.parts)
+      ? parsed.parts.map((p) => str(p, 60)).filter((p): p is string => !!p)
+      : [];
+    const rawLabels = Array.isArray(parsed.part_labels) ? parsed.part_labels : [];
+    // De-duplicate by search term; a missing/bad label falls back to the term.
+    const seen = new Set<string>();
+    const pairs: [string, string][] = [];
+    parts.forEach((part, i) => {
+      if (seen.has(part.toLowerCase()) || pairs.length >= 6) return;
+      seen.add(part.toLowerCase());
+      pairs.push([part, str(rawLabels[i], 60) ?? part]);
+    });
+
+    const intent: CustomerIntent = {
+      name: str(parsed.name, 60),
+      vehicle: make
+        ? {
+            make,
+            model: str(rawVehicle!.model, 40),
+            year: year && /^\d{4}$/.test(year) ? year : null,
+            engine: str(rawVehicle!.engine, 20),
+          }
+        : null,
+      vehicleIndex: index !== null && index >= 0 && index < context.savedVehicles.length ? index : null,
+      parts: pairs.map(([part]) => part),
+      partLabels: pairs.map(([, label]) => label),
+      partType,
+      question: str(parsed.question, 300),
+    };
+    logger.info(`[INTERPRET] (${context.step}) "${customerText}" -> ${JSON.stringify(intent)}`);
+    return intent;
+  } catch (error: any) {
+    logger.error(`Claude interpreter error: ${error.message}`);
     return null;
   }
 }

@@ -19,7 +19,13 @@ import {
   getOrderByNumber,
   type MultiItemDraft,
 } from '../models/order.model.js';
-import { getRecentMessagesByPhone } from '../models/conversation.model.js';
+import {
+  getOrCreateActiveConversation,
+  getRecentMessagesByPhone,
+  updateConversationState,
+  type Conversation,
+  type ConversationState,
+} from '../models/conversation.model.js';
 import { createAlert } from '../models/alert.model.js';
 import * as vehicleService from './vehicle.service.js';
 import * as productService from './product.service.js';
@@ -37,7 +43,17 @@ import {
   uploadCatalogImageToMeta,
 } from './whatsapp.service.js';
 import { isAiBudgetAvailable, recordAiUsage } from './aiUsage.service.js';
-import { getJSON, SESSION_TTL, setJSON } from './cache.service.js';
+import { deleteKey, getJSON, SESSION_TTL, setJSON } from './cache.service.js';
+import { thinkingOff } from '../utils/claude.js';
+import { getAiSettings } from './aiSettings.service.js';
+
+interface PendingBasket {
+  part_type: string | null;
+  vehicle: { make: string; model: string | null; year: string } | null;
+  remaining_parts: string[];
+  selected_items: Array<{ part: string; offer_id: number; name: string }>;
+  skipped_parts: string[];
+}
 
 const anthropic = new Anthropic({ apiKey: config.anthropic.apiKey });
 
@@ -50,7 +66,7 @@ STRICT SCOPE & PURPOSE:
 FORMATTING & WHATSAPP UI RULES:
 - ALWAYS send your reply to the customer by calling one of the WhatsApp UI reply tools: reply_text, reply_buttons, reply_list, reply_carousel, or reply_location_request.
 - Speak naturally, warmly, and helpfully like a knowledgeable human sales advisor at Rede Peças (not robotic or scripted).
-- NEVER write fake button/menu brackets like "[Option A | Option B]" or "[OEM / Aftermarket / ...]" inside reply_text! Whenever offering choices, menus, vehicle pickers, part types, search results, or payment methods, you MUST call reply_buttons, reply_list, or reply_carousel.
+- NEVER write fake button/menu brackets like "[Option A | Option B]" or "[OEM / Aftermarket / ...]" OR plain-text numbered choice menus (e.g. "1. OEM\n2. Aftermarket" or "1. Hyundai...\n2. Kia...") inside reply_text! Whenever offering choices, menus, vehicle pickers, part types, search results, or payment methods, you MUST call reply_buttons, reply_list, or reply_carousel.
 - Use WhatsApp single-asterisk *bold* ONLY (NEVER use **double asterisks** and NEVER use Markdown tables).
 
 ZERO-HALLUCINATION & GROUNDING RULE:
@@ -58,14 +74,24 @@ ZERO-HALLUCINATION & GROUNDING RULE:
 - ALWAYS call the backend data tools to read real data, decode VINs, validate NIFs/fields, create orders, or check order statuses.
 - NEVER tell the customer "I'm creating your order" or "checking stock" unless you have actually called create_order in this turn!
 - NEVER say an order is approved or payment is confirmed unless active_orders in LIVE_STATE_SNAPSHOT literally shows status 'approved'. If a customer says "Payment done" / "I paid" while status is awaiting_payment_proof or awaiting_agent_confirmation, ask for the payment proof photo/PDF or confirm that the team is verifying it.
-- If a part is not in stock or not found, clearly inform the customer and offer to check with suppliers (submit_supplier_inquiry) or join the restock waitlist (join_waitlist).
+- If a part is not in stock or not found, say so clearly. If outOfStockMatch exists, offer the restock waitlist (join_waitlist). If nothing matches at all, offer to have our team check with suppliers (submit_supplier_inquiry) — never leave the customer at a dead end.
 
 LANGUAGE RULE:
 - You MUST reply ONLY in the customer's locked locale from the State Snapshot ('pt' = Angolan Portuguese, 'en' = English).
 - NEVER switch languages on your own, even if the customer says "Hi", "Ok", or mixes English/Portuguese words. Language only changes when the customer taps the 🌐 button.
+- In Portuguese, always address the customer as "tu" (Angolan Portuguese, polite but warm: "o teu carro", "diz-me", "escolhe"), never "você", "o senhor" or "o seu", and never Brazilian expressions.
+
+CATALOG SEARCH LANGUAGE:
+- The product catalog is in ENGLISH. Whatever language the customer writes in, ALWAYS pass search_catalog the English catalog name of the part, with spelling mistakes fixed (e.g. "pastilhas de travão"/"pastilhas d travao" → "brake pads", "filtro de óleo" → "oil filter", "amortecedor" → "shock absorber", "correia de distribuição" → "timing belt", "disco de travão" → "brake disc", "vela" → "spark plug").
+- NEVER tell the customer a part is unavailable after a single empty search: retry once with an alternative English name (e.g. "brake pad", "front brake pads") first.
 
 BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
-1. Greeting / Main Menu: When registration_status is 'complete' and the customer has a vehicle on file and sends a greeting, use reply_list for the Main Menu (Search parts, Order status, Add vehicle, 🌐 Switch language [id: lang_switch]).
+1. Greeting / Main Menu:
+   - FIRST check conversation_state in LIVE_STATE_SNAPSHOT:
+     * If conversation_state is 'AWAITING_STOCK', 'AWAITING_PAYMENT', or 'VERIFYING' and the customer sends a simple greeting ("Hi", "Hey", "Hello", "Olá", "Ok"), do NOT show the Main Menu — reply concisely confirming the order's current status.
+     * If conversation_state is 'CONFIRMED', 'SEARCHING', or 'WAITLISTED' and the customer sends a greeting ("Hi", "Hey", "Hello", "Olá"), ALWAYS call reply_list with the EXACT SAME 4-row Main Menu below (you can briefly welcome them back in the list body text — do NOT send plain text only, and do NOT say a Mobile POS payment visit is still pending for an 'approved' order!).
+     * EN titles (exact): 1) id="search_parts", title="Search parts"  2) id="order_status", title="Order status"  3) id="add_vehicle", title="Add vehicle"  4) id="lang_switch", title="🌐 Switch language"
+     * PT titles (exact): 1) id="search_parts", title="Procurar peças"  2) id="order_status", title="Estado do pedido"  3) id="add_vehicle", title="Adicionar veículo"  4) id="lang_switch", title="🌐 Mudar idioma"
 2. Profile Onboarding: If registration_status !== 'complete', ask for their name. When they reply (e.g. "My Name Is Vivek Makwana"), extract ONLY the actual name ("Vivek Makwana", never "My Name Is...") and call save_customer_profile.
 3. Vehicle Identification:
    - If the customer has no confirmed vehicle on file (or asks to add another):
@@ -73,25 +99,37 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
      * Otherwise, send reply_buttons with 3 options: VIN (id: vid_vin), Photo of Livrete (id: vid_doc), Manual entry (id: vid_manual).
    - If the customer has 2+ vehicles and hasn't specified which one, ask using reply_list.
 4. Part Type & Catalog Search:
+   - SMART EXTRACTION: If the customer already sent their name, vehicle, part type, and/or part(s) in one sentence, save all provided data immediately and skip straight to the next missing step.
    - BEFORE calling search_catalog, ALWAYS ask the customer for Part Type using reply_list (NEVER reply_buttons!) with all 5 options: OEM, Aftermarket, New, Second Hand, and Any — UNLESS the customer already specified one in their message.
-   - Then call search_catalog (and search_services if relevant).
+   - Then call search_catalog (and search_services if relevant) using that selected product_type.
+   - ONE-BY-ONE MULTI-PRODUCT FLOW (USE THE BASKET TOOLS — MANDATORY):
+     1) When the customer asks for 2 or more parts (e.g. "oil filter, brake pads and timing chain"), IMMEDIATELY call start_basket with all requested part names (and part_type once known). If part_type is not yet chosen, ask via reply_list (NEVER plain text!) first, then call start_basket.
+     2) Search and show top 3 options (with images + actual product names) for ONLY remaining_parts[0] from pending_basket in LIVE_STATE_SNAPSHOT.
+     3) When the customer picks an item for that part, call basket_select_item(offer_id) — NEVER call create_order while remaining_parts is non-empty!
+     4) If a part in remaining_parts has 0 in-stock matches in that part_type, check alternatives in the SAME part_type; if still 0, offer "Join waitlist" (if outOfStockMatch exists) and "Switch part type" via reply_buttons. If the customer skips/waitlists it, call basket_skip_item so the queue moves to the next part.
+     5) Keep going until basket_select_item / basket_skip_item returns readyToOrder: true (remaining_parts is empty).
+     6) THEN call create_order ONCE passing all selected offer_id(s) together so ONE combined stock confirmation goes to the admin.
+     7) If the customer cancels or changes their whole request mid-basket, call cancel_basket before doing anything else.
+   - When the customer taps a product button/list row, you may receive "[SELECTED_OFFER_ID: <id>] <name>". If pending_basket is active, IMMEDIATELY call basket_select_item with that exact offer_id and WITHOUT a part (it applies to the current part, remaining_parts[0]).
    - Presenting search results:
-     * ALWAYS use the *product name* (name) as the row/button title — NEVER the supplier name.
-     * If 2+ results have a non-empty image_url, use reply_carousel (which automatically falls back to reply_list if needed).
-     * If 1 result has a non-empty image_url, use reply_buttons with header_image_url.
-     * Otherwise, use reply_list (up to 3 results showing product name, SKU, price AOA, and delivery time).
-5. Out of Stock / Not Found:
-   - If outOfStockMatch exists, offer join_waitlist via reply_buttons (Yes / No).
-   - If nothing matches, offer supplier check via reply_buttons; on confirmation call submit_supplier_inquiry.
+     * ALWAYS use the actual *product name* (name) as the row/button title — NEVER "Select", "Order", or the supplier name.
+     * If 2+ results have a non-empty image_url, use reply_carousel (which automatically falls back to reply_list using the card's title field = product name).
+     * If 1 result has a non-empty image_url for the current requested product, use reply_buttons with header_image_url and button title = short product name or "Order".
+     * Otherwise, use reply_list (up to 3 results for the current requested product, showing product name as title, and SKU + price AOA + delivery time in description).
+5. Out of Stock / Not Found (BEFORE an order exists):
+   - If search_catalog finds nothing in the chosen part_type, offer via reply_buttons: "Switch part type" (then re-ask part type via reply_list) and either "Join waitlist" (only if outOfStockMatch exists — call join_waitlist on confirmation) or "Check with suppliers" (when nothing matched at all — call submit_supplier_inquiry on confirmation).
+   - AFTER an order exists, an item the team marks unavailable is handled automatically by the system (it sends the customer its own alternatives list / waitlist buttons). NEVER search alternatives or create a new order for it yourself — see pending_choice below.
 6. Order Creation:
-   - Once customer selects item(s), IMMEDIATELY call create_order passing the exact offer_id(s) (NOT list index 1/2/3!) from search_catalog.
+   - Single product: once customer selects the item, IMMEDIATELY call create_order passing its exact offer_id (NOT list index 1/2/3!) from search_catalog.
+   - Multi-product: keep track of the selected offer_id(s) as the customer picks one by one; once all requested products are resolved, call create_order ONCE with ALL selected offer_id(s) together.
    - NEVER ask for Individual/Company, NIF, Address, or Payment Method BEFORE create_order + admin stock confirmation! Those are collected automatically after the admin confirms stock.
    - When create_order returns messageAlreadySentToCustomer: true, do NOT send a duplicate "order created / checking stock" message.
 7. Customer Details & Proforma: ONLY when LIVE_STATE_SNAPSHOT shows an order with status 'awaiting_customer_details', collect customer_type ('individual' or 'company'), NIF, and delivery address (use reply_location_request when asking for address), save via save_customer_profile, then call send_proforma_and_payment_options using that exact order number.
 8. Payment: ONLY when LIVE_STATE_SNAPSHOT shows an order with status 'awaiting_payment_method', present payment methods via reply_buttons (Bank, Multicaixa Express, Mobile POS / TPA). On choice, call select_payment_method.
 9. Order Statuses & Approved Orders:
    - IMPORTANT: Order status 'approved' means PAYMENT IS ALREADY CONFIRMED and the invoice is issued — NEVER ask for payment or say the team will arrange payment collection for an 'approved' order. Only mention delivery/pickup if applicable.
-10. Off-Script Questions Mid-Flow: Answer delivery, pricing, OEM vs. Aftermarket, compatibility, or order-status questions truthfully using tools, then smoothly return to the active step's buttons/list.`;
+10. Off-Script Questions Mid-Flow: Answer delivery, pricing, OEM vs. Aftermarket, compatibility, or order-status questions truthfully using tools, then smoothly return to the active step's buttons/list.
+11. pending_choice: when LIVE_STATE_SNAPSHOT.pending_choice is not null, the system has already sent the customer a list/buttons for an existing order (an alternative pick, alternatives-or-waitlist, waitlist opt-in, or restock re-order). Answer their question briefly with reply_text, then ask them to pick from the options already sent. NEVER call search_catalog, start_basket or create_order for that item.`;
 
 const TOOLS: Anthropic.Tool[] = [
   // --- WhatsApp UI Reply Tools ---
@@ -175,6 +213,7 @@ const TOOLS: Anthropic.Tool[] = [
           items: {
             type: 'object',
             properties: {
+              title: { type: 'string', description: 'Actual product name (used in list fallback, NEVER "Select").' },
               image_url: { type: 'string' },
               body_text: { type: 'string' },
               button_id: { type: 'string' },
@@ -243,7 +282,7 @@ const TOOLS: Anthropic.Tool[] = [
   {
     name: 'search_catalog',
     description:
-      'Searches in-stock products (parts, accessories, lubricants) in PostgreSQL with vehicle-fit check and optional product_type filter. Also returns outOfStockMatch and image_url.',
+      'Searches in-stock products (parts, accessories, lubricants) in PostgreSQL with vehicle-fit check and optional product_type filter. The catalog is in ENGLISH: query must be the English part name with typos fixed (e.g. "brake pads", never "pastilhas de travão"). Put ONLY the part name in query (NEVER include OEM/Aftermarket inside query — pass that in product_type). If the customer asked for 2+ parts, you MUST call start_basket FIRST before calling search_catalog. Also returns outOfStockMatch and image_url.',
     input_schema: {
       type: 'object',
       properties: {
@@ -266,6 +305,52 @@ const TOOLS: Anthropic.Tool[] = [
       },
       required: ['service_category'],
     },
+  },
+  {
+    name: 'start_basket',
+    description:
+      'Starts a persistent multi-product selection queue when the customer asks for 2 or more parts. Always call this before searching when multiple parts are requested.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        parts: { type: 'array', items: { type: 'string' }, minItems: 2 },
+        part_type: { type: 'string' },
+        vehicle_make: { type: 'string' },
+        vehicle_model: { type: 'string' },
+        vehicle_year: { type: 'string' },
+      },
+      required: ['parts'],
+    },
+  },
+  {
+    name: 'basket_select_item',
+    description:
+      'Records the customer selected offer_id for the current pending part in the multi-product basket and advances to the next part.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        offer_id: { type: 'number' },
+        part: { type: 'string' },
+      },
+      required: ['offer_id'],
+    },
+  },
+  {
+    name: 'basket_skip_item',
+    description:
+      'Marks the current pending part in the multi-product basket as skipped or waitlisted and advances to the next part.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        part: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'cancel_basket',
+    description:
+      'Discards the active multi-product basket when the customer cancels or changes their request entirely. Nothing is ordered.',
+    input_schema: { type: 'object', properties: {} },
   },
   {
     name: 'create_order',
@@ -341,9 +426,7 @@ const TOOLS: Anthropic.Tool[] = [
   },
 ];
 
-const CACHED_TOOLS: Anthropic.Tool[] = TOOLS.map((tool, index) =>
-  index === TOOLS.length - 1 ? { ...tool, cache_control: { type: 'ephemeral' } } : tool
-);
+
 
 function normalizeWhatsAppText(text: string): string {
   return text.replace(/\*\*(.+?)\*\*/g, '*$1*');
@@ -365,22 +448,219 @@ async function resolveMediaTarget(
   return null;
 }
 
-async function buildStateSnapshot(phone: string): Promise<string> {
-  const [customer, vehicles, ordersRes] = await Promise.all([
+/**
+ * Describes the deterministic prompt (if any) the customer still has to
+ * answer for an existing order — the controller's handlePostOrderRails owns
+ * these, so Claude must not start a parallel search/order for that item.
+ */
+async function describePendingChoice(phone: string): Promise<string | null> {
+  const [alternativeOffer, stockUnavailableOffer, waitlistOffer, restockOffer] = await Promise.all([
+    sessionService.getPendingAlternativeOffer(phone),
+    sessionService.getPendingStockUnavailableOffer(phone),
+    sessionService.getPendingWaitlistOffer(phone),
+    sessionService.getPendingRestockOrderOffer(phone),
+  ]);
+  if (alternativeOffer) return `alternative_pick for order ${alternativeOffer.orderNumber} (list already sent)`;
+  if (stockUnavailableOffer) {
+    return `alternatives_or_waitlist for order ${stockUnavailableOffer.orderNumber} (${stockUnavailableOffer.productName} unavailable, buttons already sent)`;
+  }
+  if (waitlistOffer) return `waitlist_opt_in for ${waitlistOffer.productName} (buttons already sent)`;
+  if (restockOffer) return `restock_reorder for ${restockOffer.productName} (buttons already sent)`;
+  return null;
+}
+
+const UNIVERSAL_TOOLS = new Set([
+  'reply_text',
+  'reply_buttons',
+  'reply_list',
+  'reply_carousel',
+  'reply_location_request',
+  'get_order_status',
+]);
+
+/**
+ * State-scoped tool allow-list: on each turn Claude receives ONLY the tools
+ * valid for the current persisted state (plus universal UI/status tools), so
+ * it cannot jump out of order (e.g. create_order mid-onboarding or
+ * send_proforma before stock confirmation).
+ */
+const STATE_ALLOWED_TOOLS: Record<ConversationState, Set<string>> = {
+  ONBOARDING: new Set([
+    'save_customer_profile',
+    'identify_vehicle_by_vin',
+    'save_vehicle_manual',
+  ]),
+  SEARCHING: new Set([
+    'save_customer_profile',
+    'identify_vehicle_by_vin',
+    'save_vehicle_manual',
+    'search_catalog',
+    'search_services',
+    'start_basket',
+    'join_waitlist',
+    'submit_supplier_inquiry',
+  ]),
+  SELECTING: new Set([
+    'search_catalog',
+    'search_services',
+    'start_basket',
+    'basket_select_item',
+    'basket_skip_item',
+    'cancel_basket',
+    'create_order',
+    'join_waitlist',
+    'submit_supplier_inquiry',
+  ]),
+  AWAITING_STOCK: new Set([]),
+  UNAVAILABLE: new Set([
+    'search_catalog',
+    'join_waitlist',
+    'create_order',
+    'basket_skip_item',
+  ]),
+  AWAITING_PAYMENT: new Set([
+    'save_customer_profile',
+    'send_proforma_and_payment_options',
+    'select_payment_method',
+  ]),
+  VERIFYING: new Set([]),
+  CONFIRMED: new Set([
+    'search_catalog',
+    'search_services',
+    'start_basket',
+    'identify_vehicle_by_vin',
+    'save_vehicle_manual',
+  ]),
+  WAITLISTED: new Set([
+    'search_catalog',
+    'search_services',
+    'start_basket',
+    'identify_vehicle_by_vin',
+    'save_vehicle_manual',
+  ]),
+};
+
+function getToolsForState(state: ConversationState): Anthropic.Tool[] {
+  const allowed = STATE_ALLOWED_TOOLS[state];
+  const filtered = TOOLS.filter((t) => UNIVERSAL_TOOLS.has(t.name) || allowed.has(t.name));
+  return filtered.map((tool, index) =>
+    index === filtered.length - 1 ? { ...tool, cache_control: { type: 'ephemeral' } } : tool
+  );
+}
+
+function deriveConversationState(params: {
+  customer: { registration_status?: string | null } | null;
+  vehicleCount: number;
+  orders: Array<{ status?: string | null }>;
+  pendingBasket: PendingBasket | null;
+  hasRecentOffers: boolean;
+}): ConversationState {
+  if (!params.customer || params.customer.registration_status !== 'complete' || params.vehicleCount === 0) {
+    return 'ONBOARDING';
+  }
+
+  const latestActiveOrder = params.orders.find(
+    (o) =>
+      o.status &&
+      !['approved', 'rejected', 'cancelled'].includes(o.status)
+  );
+
+  if (latestActiveOrder) {
+    switch (latestActiveOrder.status) {
+      case 'awaiting_stock_confirmation':
+        return 'AWAITING_STOCK';
+      case 'stock_unavailable':
+      case 'awaiting_alternative_resolution':
+        return 'UNAVAILABLE';
+      case 'awaiting_customer_details':
+      case 'awaiting_payment_method':
+      case 'awaiting_bank_subtype':
+      case 'awaiting_payment_proof':
+        return 'AWAITING_PAYMENT';
+      case 'awaiting_proof_verification':
+      case 'payment_proof_received':
+      case 'awaiting_agent_confirmation':
+        return 'VERIFYING';
+      default:
+        break;
+    }
+  }
+
+  if (
+    params.pendingBasket &&
+    (params.pendingBasket.remaining_parts.length > 0 || params.pendingBasket.selected_items.length > 0)
+  ) {
+    return 'SELECTING';
+  }
+
+  if (params.hasRecentOffers) {
+    return 'SELECTING';
+  }
+
+  if (params.orders.some((o) => o.status === 'approved')) {
+    return 'CONFIRMED';
+  }
+
+  return 'SEARCHING';
+}
+
+async function syncBasketToConversation(
+  phone: string,
+  basket: PendingBasket | null
+): Promise<void> {
+  const conv = await getOrCreateActiveConversation(phone);
+  const nextData = { ...(conv.state_data ?? {}) };
+  if (basket) {
+    nextData.pending_basket = basket;
+  } else {
+    delete nextData.pending_basket;
+  }
+  await updateConversationState(conv.id, conv.state, nextData);
+}
+
+async function buildStateContext(phone: string): Promise<{
+  conversation: Conversation;
+  state: ConversationState;
+  snapshot: string;
+}> {
+  const [conversation, customer, vehicles, ordersRes, redisBasket, lastOffers] = await Promise.all([
+    getOrCreateActiveConversation(phone),
     getCustomerByPhone(phone),
     getCustomerVehicles(phone),
     db.query(
-      `SELECT number, status, unit_price, quantity, items, created_at
+      `SELECT number, status, part_type, product_id, search_query, unit_price, quantity, items, created_at
        FROM orders
        WHERE customer_phone = $1
        ORDER BY created_at DESC
        LIMIT 5`,
       [phone]
     ),
+    getJSON<PendingBasket>(`ai_basket:${phone}`),
+    getJSON<Array<{ offer_id: number }>>(`ai_last_offers:${phone}`),
   ]);
 
+  const dbBasket = (conversation.state_data?.pending_basket as PendingBasket | undefined) ?? null;
+  const pendingBasket = redisBasket ?? dbBasket;
+  if (!redisBasket && dbBasket) {
+    await setJSON(`ai_basket:${phone}`, dbBasket, SESSION_TTL);
+  }
+
+  const pendingChoice = await describePendingChoice(phone);
+  const state = deriveConversationState({
+    customer,
+    vehicleCount: vehicles.length,
+    orders: ordersRes.rows,
+    pendingBasket,
+    hasRecentOffers: (lastOffers?.length ?? 0) > 0,
+  });
+
+  if (conversation.state !== state) {
+    await updateConversationState(conversation.id, state);
+  }
+
   const lockedLocale = customer?.locale === 'en' ? 'en' : 'pt';
-  return JSON.stringify({
+  const snapshot = JSON.stringify({
+    conversation_state: state,
     locked_locale: lockedLocale,
     customer: customer
       ? {
@@ -399,15 +679,92 @@ async function buildStateSnapshot(phone: string): Promise<string> {
       year: v.year,
       engine_number: v.engine_number,
     })),
+    pending_basket: pendingBasket ?? null,
+    pending_choice: pendingChoice,
     active_orders: ordersRes.rows,
   });
+
+  return { conversation, state, snapshot };
+}
+
+/**
+ * Maps whatever part type the model passes (a tapped row's title or id, in
+ * either language) to a catalog `product_type` value, or null = no filter.
+ * "Any"/"Qualquer" must be null — passed through raw, the SQL filtered on
+ * product_type = 'Any', which no product has, so every search came back empty.
+ */
+function normalizePartType(value: unknown): string | null {
+  const v = String(value ?? '').toLowerCase().normalize('NFD').replace(/[^a-z]/g, '');
+  if (!v) return null;
+  if (v.includes('oem') || v.includes('original')) return 'OEM';
+  if (v.includes('aftermarket') || v.includes('alternativ')) return 'Aftermarket';
+  if (v.includes('second') || v.includes('usad') || v.includes('segunda') || v.includes('used')) return 'Second Hand';
+  if (v === 'new' || v.startsWith('nov') || v === 'ptnew' || v === 'typenew') return 'New';
+  return null; // any / qualquer / unknown → search every part type
+}
+
+// WhatsApp list-row titles are cut at 24 characters (whatsapp.service clampLabel).
+const LIST_ROW_TITLE_LIMIT = 24;
+
+type LastOffer = { offer_id: number; name: string; reference?: string | null; brand?: string | null };
+
+/** The offers search_catalog returned this session, keyed by offer_id. */
+async function getLastOffersById(phone: string): Promise<Map<number, LastOffer>> {
+  const offers = (await getJSON<LastOffer[]>(`ai_last_offers:${phone}`)) ?? [];
+  return new Map(offers.map((o) => [o.offer_id, o]));
+}
+
+/**
+ * A list-row title that still tells products apart: the product name when
+ * it fits, else "brand reference" or the reference — truncating long names
+ * left several rows reading "Oil Filter Aftermarket …".
+ */
+function offerRowTitle(offer: LastOffer): string {
+  const fits = (s: string) => s.length > 0 && [...s].length <= LIST_ROW_TITLE_LIMIT;
+  const candidates = [
+    offer.name,
+    [offer.brand, offer.reference].filter(Boolean).join(' '),
+    offer.reference ?? '',
+  ].map((s) => s.trim());
+  return candidates.find(fits) ?? offer.name;
+}
+
+/**
+ * Finds which remaining basket part a pick/skip is for: the current part
+ * (index 0) when none is named, else an exact then a contains match. -1 when
+ * the named part isn't in the basket — never silently the first part.
+ */
+function findBasketPartIndex(basket: PendingBasket, part: unknown): number {
+  const wanted = typeof part === 'string' ? part.trim().toLowerCase() : '';
+  if (!wanted) return 0;
+  const parts = basket.remaining_parts.map((p) => p.toLowerCase());
+  const exact = parts.indexOf(wanted);
+  if (exact >= 0) return exact;
+  return parts.findIndex((p) => p.includes(wanted) || wanted.includes(p));
 }
 
 async function executeTool(
   phone: string,
   name: string,
   input: Record<string, any>,
-  state: { replySent: boolean; orderCreated: boolean; searchJustRan: boolean }
+  state: {
+    replySent: boolean;
+    orderCreated: boolean;
+    searchJustRan: boolean;
+    turnOffers: Array<{
+      offer_id: number;
+      name: string;
+      reference: string;
+      brand?: string | null;
+      product_type?: string | null;
+      price_aoa: number;
+      quantity: number;
+      delivery_time: string;
+      service_category?: string | null;
+      supplier?: string | null;
+      image_url?: string | null;
+    }>;
+  }
 ): Promise<unknown> {
   switch (name) {
     // --- WhatsApp UI Reply Tools ---
@@ -418,6 +775,12 @@ async function executeTool(
         return {
           ok: false,
           error: 'NEVER write [Option A | Option B] or [Option A / Option B] brackets in reply_text! Call reply_buttons or reply_list instead.',
+        };
+      }
+      if (/^\s*1[.)]\s+.+\n\s*2[.)]\s+/m.test(body) && /\b(oem|aftermarket|second hand|hyundai|toyota|kia|nissan|mitsubishi)\b/i.test(body)) {
+        return {
+          ok: false,
+          error: 'NEVER send a numbered plain-text menu for vehicles or part types! Call reply_list or reply_buttons instead.',
         };
       }
       if (!state.orderCreated && /\b(creating your order|confirming stock|order has been created|a criar o teu pedido)\b/i.test(body)) {
@@ -461,11 +824,38 @@ async function executeTool(
       const buttonText = String(input.button_text || 'Opções').trim();
       const rows = Array.isArray(input.rows) ? input.rows.slice(0, 10) : [];
       if (!body || !rows.length) return { ok: false, error: 'body and 1-10 rows required' };
-      const formattedRows = rows.map((r: any) => ({
-        id: String(r.id || '').trim(),
-        title: String(r.title || '').trim(),
-        ...(r.description ? { description: String(r.description).trim() } : {}),
-      }));
+      const isMainMenu =
+        rows.some((r: any) => String(r.id || '').trim() === 'search_parts') &&
+        rows.some((r: any) => String(r.id || '').trim() === 'order_status' || String(r.id || '').trim() === 'lang_switch');
+      let formattedRows: Array<{ id: string; title: string; description?: string }>;
+      if (isMainMenu) {
+        const customer = await getCustomerByPhone(phone);
+        const isEn = customer?.locale === 'en';
+        formattedRows = isEn
+          ? [
+              { id: 'search_parts', title: 'Search parts', description: 'Find parts for your vehicle' },
+              { id: 'order_status', title: 'Order status', description: 'Check your active orders' },
+              { id: 'add_vehicle', title: 'Add vehicle', description: 'Register another car' },
+              { id: 'lang_switch', title: '🌐 Switch language', description: 'Change to Portuguese' },
+            ]
+          : [
+              { id: 'search_parts', title: 'Procurar peças', description: 'Encontrar peças para o teu veículo' },
+              { id: 'order_status', title: 'Estado do pedido', description: 'Ver os teus pedidos ativos' },
+              { id: 'add_vehicle', title: 'Adicionar veículo', description: 'Registar outro carro' },
+              { id: 'lang_switch', title: '🌐 Mudar idioma', description: 'Mudar para inglês' },
+            ];
+      } else {
+        const offersById = await getLastOffersById(phone);
+        formattedRows = rows.map((r: any) => {
+          const id = String(r.id || '').trim();
+          const offer = offersById.get(Number(id.match(/(\d+)$/)?.[1]));
+          return {
+            id,
+            title: offer ? offerRowTitle(offer) : String(r.title || '').trim(),
+            ...(r.description ? { description: String(r.description).trim() } : {}),
+          };
+        });
+      }
       const res = await sendWhatsAppList(phone, body, buttonText, formattedRows);
       await sessionService.saveActivePromptId(phone, res?.messages?.[0]?.id);
       state.replySent = true;
@@ -478,13 +868,35 @@ async function executeTool(
       const fallbackBtn = String(input.fallback_list_button_text || 'Ver opções').trim();
       if (!body || cards.length < 2) return { ok: false, error: 'body and at least 2 cards required' };
 
+      const lastOffers =
+        (await getJSON<Array<{ offer_id: number; name: string }>>(`ai_last_offers:${phone}`)) ?? [];
+      const offerNameById = new Map<number, string>(lastOffers.map((o) => [o.offer_id, o.name]));
+      const isGenericLabel = (s: string) =>
+        /^(select|order|choose|buy|pick|selecionar|encomendar|escolher|ver)$/i.test(s.trim());
+
       const resolvedCards = await Promise.all(
-        cards.map(async (c: any) => ({
-          media: await resolveMediaTarget(c.image_url),
-          bodyText: normalizeWhatsAppText(String(c.body_text || '').trim()),
-          buttonId: String(c.button_id || '').trim(),
-          buttonTitle: String(c.button_title || '').trim(),
-        }))
+        cards.map(async (c: any) => {
+          const buttonId = String(c.button_id || '').trim();
+          const buttonTitle = String(c.button_title || '').trim();
+          const bodyText = normalizeWhatsAppText(String(c.body_text || '').trim());
+          const explicitTitle = String(c.title || '').trim();
+          const matchedOfferId = Number(buttonId.replace(/^select_offer_/, ''));
+          const offerName = Number.isInteger(matchedOfferId) ? offerNameById.get(matchedOfferId) : undefined;
+          const firstBodyLine = bodyText.split('\n')[0]?.replace(/\*/g, '').trim() || '';
+          const displayTitle =
+            (explicitTitle && !isGenericLabel(explicitTitle) ? explicitTitle : '') ||
+            offerName ||
+            (!isGenericLabel(buttonTitle) ? buttonTitle : '') ||
+            firstBodyLine ||
+            buttonTitle;
+          return {
+            media: await resolveMediaTarget(c.image_url),
+            bodyText,
+            buttonId,
+            buttonTitle,
+            displayTitle,
+          };
+        })
       );
 
       const allHaveMedia = resolvedCards.every((c) => !!c.media);
@@ -512,16 +924,20 @@ async function executeTool(
       for (const c of resolvedCards) {
         if (c.media?.id) {
           try {
-            await sendWhatsAppImage(phone, c.media.id, `${c.buttonTitle}\n${c.bodyText}`);
+            await sendWhatsAppImage(phone, c.media.id, `${c.displayTitle}\n${c.bodyText}`);
           } catch {
             // Best-effort image preview before list fallback
           }
         }
       }
 
+      const offersById = await getLastOffersById(phone);
       const fallbackRows = resolvedCards.map((c) => ({
         id: c.buttonId,
-        title: c.buttonTitle,
+        title: (() => {
+          const offer = offersById.get(Number(c.buttonId.match(/(\d+)$/)?.[1]));
+          return offer ? offerRowTitle(offer) : c.displayTitle;
+        })(),
         description: c.bodyText.replace(/\n+/g, ' ').slice(0, 72),
       }));
       const listRes = await sendWhatsAppList(phone, body, fallbackBtn, fallbackRows);
@@ -634,7 +1050,17 @@ async function executeTool(
     }
 
     case 'search_catalog': {
-      const query = String(input.query || '').trim();
+      let query = String(input.query || '').trim();
+      let productType = normalizePartType(input.product_type);
+      const partTypeRegex = /\b(oem|aftermarket|second\s*hand|original)\b/i;
+      const typeMatch = query.match(partTypeRegex);
+      if (typeMatch) {
+        if (!productType) {
+          const matched = typeMatch[1].toLowerCase();
+          productType = matched === 'original' ? 'OEM' : matched.startsWith('second') ? 'Second Hand' : matched === 'oem' ? 'OEM' : 'Aftermarket';
+        }
+        query = query.replace(new RegExp(partTypeRegex.source, 'gi'), '').replace(/\s+/g, ' ').trim();
+      }
       const vehicle =
         input.vehicle_make
           ? {
@@ -643,7 +1069,6 @@ async function executeTool(
               year: input.vehicle_year ? String(input.vehicle_year) : '',
             }
           : null;
-      const productType = input.product_type ? String(input.product_type) : null;
 
       const results = await searchProductsInInventory({
         part: query,
@@ -652,7 +1077,7 @@ async function executeTool(
       });
 
       if (results.length > 0) {
-        const mapped = results.map((p) => ({
+        const mapped = results.slice(0, 3).map((p) => ({
           offer_id: p.id,
           name: p.name,
           reference: p.reference,
@@ -665,10 +1090,24 @@ async function executeTool(
           supplier: p.supplier,
           image_url: p.image_url ?? null,
         }));
-        await setJSON(`ai_last_offers:${phone}`, mapped, SESSION_TTL);
+        const prevOffers =
+          (await getJSON<typeof state.turnOffers>(`ai_last_offers:${phone}`)) ?? [];
+        const mergedMap = new Map<number, (typeof state.turnOffers)[number]>();
+        for (const item of prevOffers) mergedMap.set(item.offer_id, item);
+        for (const item of mapped) mergedMap.set(item.offer_id, item);
+        const mergedOffers = Array.from(mergedMap.values()).slice(-30);
+        await setJSON(`ai_last_offers:${phone}`, mergedOffers, SESSION_TTL);
+
+        const existingIds = new Set(state.turnOffers.map((o) => o.offer_id));
+        for (const item of mapped) {
+          if (!existingIds.has(item.offer_id)) {
+            state.turnOffers.push(item);
+            existingIds.add(item.offer_id);
+          }
+        }
         state.searchJustRan = true;
         return {
-          inStockCount: results.length,
+          inStockCount: mapped.length,
           products: mapped,
         };
       }
@@ -682,6 +1121,13 @@ async function executeTool(
         inStockCount: 0,
         products: [],
         outOfStockMatch: outOfStock,
+        // Nothing at all (not even out of stock) is usually a wording miss,
+        // not a real absence — the catalog is English, typed names vary.
+        ...(!outOfStock
+          ? {
+              hint: `No product matched "${query}". If this was not the English catalog name, or could be phrased differently, call search_catalog again with another English name BEFORE telling the customer it is unavailable.`,
+            }
+          : {}),
       };
     }
 
@@ -703,13 +1149,149 @@ async function executeTool(
       };
     }
 
+    case 'start_basket': {
+      const parts = Array.isArray(input.parts)
+        ? input.parts.map((p: any) => String(p || '').trim()).filter(Boolean)
+        : [];
+      if (parts.length < 2) {
+        return { ok: false, error: 'At least 2 parts are required to start a multi-product basket.' };
+      }
+      const basket: PendingBasket = {
+        part_type: normalizePartType(input.part_type),
+        vehicle: input.vehicle_make
+          ? {
+              make: String(input.vehicle_make).trim(),
+              model: input.vehicle_model ? String(input.vehicle_model).trim() : null,
+              year: input.vehicle_year ? String(input.vehicle_year).trim() : '',
+            }
+          : null,
+        remaining_parts: parts,
+        selected_items: [],
+        skipped_parts: [],
+      };
+      await setJSON(`ai_basket:${phone}`, basket, SESSION_TTL);
+      await syncBasketToConversation(phone, basket);
+      return {
+        ok: true,
+        nextPart: basket.remaining_parts[0],
+        remaining_parts: basket.remaining_parts,
+        part_type: basket.part_type,
+      };
+    }
+
+    case 'basket_select_item': {
+      const offerId = Number(input.offer_id);
+      if (!Number.isInteger(offerId)) return { ok: false, error: 'Valid integer offer_id is required.' };
+      const basket = await getJSON<PendingBasket>(`ai_basket:${phone}`);
+      if (!basket) return { ok: false, error: 'No active multi-product basket. Call start_basket first (or create_order for single-product).' };
+
+      const product = await getProductById(offerId);
+      if (!product) return { ok: false, error: `Offer ID ${offerId} not found or inactive.` };
+
+      if (basket.remaining_parts.length === 0) {
+        return { ok: false, error: 'Every basket part is already resolved. Call create_order now.' };
+      }
+      const removeIdx = findBasketPartIndex(basket, input.part);
+      if (removeIdx < 0) {
+        return {
+          ok: false,
+          error: `Part "${input.part}" is not in remaining_parts (${basket.remaining_parts.join(', ')}). Pass one of those exactly, or omit part for the current one (${basket.remaining_parts[0]}).`,
+        };
+      }
+
+      const [matchedPart] = basket.remaining_parts.splice(removeIdx, 1);
+      basket.selected_items.push({
+        part: matchedPart || product.name,
+        offer_id: offerId,
+        name: product.name,
+      });
+      await setJSON(`ai_basket:${phone}`, basket, SESSION_TTL);
+      await syncBasketToConversation(phone, basket);
+
+      const readyToOrder = basket.remaining_parts.length === 0;
+      return {
+        ok: true,
+        selected: { part: matchedPart || product.name, offer_id: offerId, name: product.name },
+        remaining_parts: basket.remaining_parts,
+        nextPart: basket.remaining_parts[0] ?? null,
+        selected_items: basket.selected_items,
+        readyToOrder,
+        ...(readyToOrder ? { allSelectedOfferIds: basket.selected_items.map((i) => i.offer_id) } : {}),
+      };
+    }
+
+    case 'basket_skip_item': {
+      const basket = await getJSON<PendingBasket>(`ai_basket:${phone}`);
+      if (!basket) return { ok: false, error: 'No active multi-product basket.' };
+      if (basket.remaining_parts.length === 0) {
+        return { ok: false, error: 'No remaining parts to skip.' };
+      }
+      const removeIdx = findBasketPartIndex(basket, input.part);
+      if (removeIdx < 0) {
+        return {
+          ok: false,
+          error: `Part "${input.part}" is not in remaining_parts (${basket.remaining_parts.join(', ')}).`,
+        };
+      }
+      const [skipped] = basket.remaining_parts.splice(removeIdx, 1);
+      basket.skipped_parts.push(skipped);
+
+      // Every part skipped and nothing picked: there's no order to create,
+      // so drop the basket instead of leaving it to block the next request.
+      if (basket.remaining_parts.length === 0 && basket.selected_items.length === 0) {
+        await deleteKey(`ai_basket:${phone}`);
+        await syncBasketToConversation(phone, null);
+        return {
+          ok: true,
+          basketClosed: true,
+          skipped_parts: basket.skipped_parts,
+          note: 'Every part was skipped — no order to create. Tell the customer and offer further help.',
+        };
+      }
+
+      await setJSON(`ai_basket:${phone}`, basket, SESSION_TTL);
+      await syncBasketToConversation(phone, basket);
+      const readyToOrder = basket.remaining_parts.length === 0;
+      return {
+        ok: true,
+        remaining_parts: basket.remaining_parts,
+        nextPart: basket.remaining_parts[0] ?? null,
+        selected_items: basket.selected_items,
+        skipped_parts: basket.skipped_parts,
+        readyToOrder,
+        ...(readyToOrder ? { allSelectedOfferIds: basket.selected_items.map((i) => i.offer_id) } : {}),
+      };
+    }
+
+    case 'cancel_basket': {
+      await deleteKey(`ai_basket:${phone}`);
+      await syncBasketToConversation(phone, null);
+      return { ok: true, cancelled: true };
+    }
+
     case 'create_order': {
-      const rawIds = Array.isArray(input.product_ids) ? input.product_ids.map(Number).filter(Number.isInteger) : [];
+      const basket = await getJSON<PendingBasket>(`ai_basket:${phone}`);
+      if (basket && basket.remaining_parts.length > 0) {
+        return {
+          ok: false,
+          error: `Cannot create order yet! Multi-product basket still has pending part(s): ${basket.remaining_parts.join(', ')}. Search and let the customer choose (or call basket_skip_item) for EACH remaining part first.`,
+        };
+      }
+
+      // With a basket, its own picks ARE the order — ids the model passes are
+      // ignored, so a stray or hallucinated id can never sneak in an extra item.
+      const rawIds =
+        basket && basket.selected_items.length > 0
+          ? [...new Set(basket.selected_items.map((i) => i.offer_id))]
+          : Array.isArray(input.product_ids)
+            ? input.product_ids.map(Number).filter(Number.isInteger)
+            : [];
       if (!rawIds.length) return { ok: false, error: 'At least one valid offer_id is required.' };
 
       const lastOffers = (await getJSON<Array<{ offer_id: number; reference: string }>>(`ai_last_offers:${phone}`)) ?? [];
+      const basketOfferIds = new Set(basket?.selected_items.map((i) => i.offer_id) ?? []);
       if (lastOffers.length > 0) {
-        const validOfferIds = new Set(lastOffers.map((o) => o.offer_id));
+        const validOfferIds = new Set([...lastOffers.map((o) => o.offer_id), ...basketOfferIds]);
         const invalid = rawIds.filter((id) => !validOfferIds.has(id));
         if (invalid.length > 0) {
           return {
@@ -727,18 +1309,26 @@ async function executeTool(
       }
 
       const orderNumber = await generateOrderNumber();
-      const partType = input.part_type ? String(input.part_type) : null;
+      const partType = normalizePartType(input.part_type) ?? basket?.part_type ?? null;
       const searchQuery = input.search_query ? String(input.search_query) : null;
 
       if (products.length === 1) {
         await createOrder(orderNumber, phone, products[0], partType, searchQuery);
       } else {
-        const drafts: MultiItemDraft[] = products.map((p) => ({
-          product: p,
-          service: null,
-          query: searchQuery ?? p.name,
-        }));
+        const drafts: MultiItemDraft[] = products.map((p) => {
+          const matchedBasketItem = basket?.selected_items.find((i) => i.offer_id === p.id);
+          return {
+            product: p,
+            service: null,
+            query: matchedBasketItem?.part ?? searchQuery ?? p.name,
+          };
+        });
         await createMultiItemOrder(orderNumber, phone, drafts, partType);
+      }
+
+      if (basket) {
+        await deleteKey(`ai_basket:${phone}`);
+        await syncBasketToConversation(phone, null);
       }
 
       await productService.requestStockConfirmation(phone, orderNumber);
@@ -858,17 +1448,20 @@ export async function handleInboundWithSalesAgent(
   phone: string,
   userContent: string
 ): Promise<boolean> {
-  if (!config.anthropic.salesAgentEnabled) return false;
+  if (!(await getAiSettings()).enabled) return false;
   if (!(await isAiBudgetAvailable())) {
     logger.warn(`[SALES AGENT] Monthly AI budget reached; falling back for ${phone}`);
     return false;
   }
 
   try {
-    const [stateSnapshot, historyRows] = await Promise.all([
-      buildStateSnapshot(phone),
-      getRecentMessagesByPhone(phone, 16),
+    const [context, historyRows] = await Promise.all([
+      buildStateContext(phone),
+      getRecentMessagesByPhone(phone, 45),
     ]);
+    let activeState: ConversationState = context.state;
+    const stateSnapshot = context.snapshot;
+    logger.info(`[ORCHESTRATOR] ${phone} state=${activeState} input="${userContent.slice(0, 120)}"`);
 
     const messages: Anthropic.MessageParam[] = [];
     for (const row of historyRows) {
@@ -888,9 +1481,26 @@ export async function handleInboundWithSalesAgent(
       lastMsg.content += `\n${userContent}`;
     }
 
-    const model = config.anthropic.salesModel;
+    const { model } = await getAiSettings();
     const MAX_ROUNDS = 6;
-    const state = { replySent: false, orderCreated: false, searchJustRan: false };
+    const state = {
+      replySent: false,
+      orderCreated: false,
+      searchJustRan: false,
+      turnOffers: [] as Array<{
+        offer_id: number;
+        name: string;
+        reference: string;
+        brand?: string | null;
+        product_type?: string | null;
+        price_aoa: number;
+        quantity: number;
+        delivery_time: string;
+        service_category?: string | null;
+        supplier?: string | null;
+        image_url?: string | null;
+      }>,
+    };
 
     for (let round = 0; round < MAX_ROUNDS; round++) {
       if (!(await isAiBudgetAvailable())) {
@@ -900,6 +1510,7 @@ export async function handleInboundWithSalesAgent(
 
       const response = await anthropic.messages.create({
         model,
+        ...thinkingOff(model),
         max_tokens: 900,
         system: [
           {
@@ -912,7 +1523,7 @@ export async function handleInboundWithSalesAgent(
             text: `LIVE_STATE_SNAPSHOT:\n${stateSnapshot}`,
           },
         ],
-        tools: CACHED_TOOLS,
+        tools: getToolsForState(activeState),
         messages,
       });
 
@@ -952,6 +1563,10 @@ export async function handleInboundWithSalesAgent(
         }
 
         messages.push({ role: 'user', content: toolResults });
+        // Refresh state after tool calls so the next round sees newly unlocked tools
+        // (e.g. SEARCHING -> SELECTING right after search_catalog, or ONBOARDING -> SEARCHING).
+        const refreshed = await buildStateContext(phone);
+        activeState = refreshed.state;
         continue;
       }
 
@@ -963,17 +1578,19 @@ export async function handleInboundWithSalesAgent(
       // reply_carousel / reply_list, send the cached offers deterministically with images.
       if (state.searchJustRan) {
         const lastOffers =
-          (await getJSON<
-            Array<{
-              offer_id: number;
-              name: string;
-              reference: string;
-              price_aoa: number;
-              delivery_time: string;
-              supplier?: string;
-              image_url?: string | null;
-            }>
-          >(`ai_last_offers:${phone}`)) ?? [];
+          state.turnOffers.length > 0
+            ? state.turnOffers
+            : (await getJSON<
+                Array<{
+                  offer_id: number;
+                  name: string;
+                  reference: string;
+                  price_aoa: number;
+                  delivery_time: string;
+                  supplier?: string;
+                  image_url?: string | null;
+                }>
+              >(`ai_last_offers:${phone}`)) ?? [];
 
         const lockedLocale = (await getCustomerByPhone(phone))?.locale === 'en' ? 'en' : 'pt';
         if (lastOffers.length >= 2) {
@@ -986,7 +1603,8 @@ export async function handleInboundWithSalesAgent(
                   ? 'Here are the available options — choose the one you prefer:'
                   : 'Aqui estão as opções disponíveis — escolhe a que preferires:',
               fallback_list_button_text: lockedLocale === 'en' ? 'View options' : 'Ver opções',
-              cards: lastOffers.map((o) => ({
+              cards: lastOffers.slice(0, 10).map((o) => ({
+                title: o.name,
                 image_url: o.image_url || '',
                 body_text: `${o.reference} · ${o.price_aoa} AOA · ${o.delivery_time}`,
                 button_id: `select_offer_${o.offer_id}`,

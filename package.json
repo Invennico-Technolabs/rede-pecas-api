@@ -14,10 +14,11 @@
     "db:clear": "node db/clear.js",
     "docs:flow": "node scripts/generate-flow-doc.js",
     "admin:cli": "node scripts/admin-cli.js",
+    "agent:replay": "node scripts/agent-replay.js",
     "vin:compare": "node scripts/vin-decode-compare.js"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.36.0",
+    "@anthropic-ai/sdk": "^1.23.0",
     "axios": "^1.6.7",
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",

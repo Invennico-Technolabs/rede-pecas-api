@@ -4,10 +4,11 @@ import { logger } from "../config/logger.js";
 import { isAiBudgetAvailable, recordAiUsage } from "./aiUsage.service.js";
 import { updateCustomer } from "../models/customer.model.js";
 import { updateManualCollection } from "../models/vehicle.model.js";
+import { thinkingOff, responseText } from "../utils/claude.js";
+import { getAiSettings } from "./aiSettings.service.js";
 
 const anthropic = new Anthropic({ apiKey: config.anthropic.apiKey });
 
-const VALIDATION_MODEL = "claude-haiku-4-5-20251001";
 
 export const MAX_VALIDATION_ATTEMPTS = 3;
 
@@ -63,8 +64,10 @@ export async function validateFreeText(kind: FreeTextFieldKind, value: string, c
       return { valid: true };
     }
 
+    const { model } = await getAiSettings();
     const response = await anthropic.messages.create({
-      model: VALIDATION_MODEL,
+      model,
+      ...thinkingOff(model),
       max_tokens: 200,
       messages: [{
         role: "user",
@@ -74,12 +77,12 @@ export async function validateFreeText(kind: FreeTextFieldKind, value: string, c
     });
 
     void recordAiUsage({
-      model: VALIDATION_MODEL,
+      model,
       callType: `validate_${kind}`,
       usage: response.usage,
     });
 
-    const text = response.content[0].type === 'text' ? response.content[0].text.trim() : '';
+    const text = responseText(response.content).trim();
 
     try {
       const parsed = JSON.parse(text.replace(/```json|```/g, "").trim());

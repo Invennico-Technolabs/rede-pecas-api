@@ -72,6 +72,14 @@ export async function getMonthSpendUsd(monthKey?: string): Promise<number> {
 }
 
 /**
+ * Forgets which budget alerts were already sent this month, so they fire
+ * again against a new budget (e.g. raised mid-month after the 100% alert).
+ */
+export async function clearBudgetAlertsForMonth(monthKey: string): Promise<void> {
+  await db.query('DELETE FROM ai_budget_alerts WHERE month_key = $1', [monthKey]);
+}
+
+/**
  * Idempotently claims a monthly budget-threshold alert so each threshold
  * (e.g. 80%, 90%, 100%) is sent at most once per calendar month.
  */

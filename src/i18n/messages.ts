@@ -28,6 +28,13 @@ interface Messages {
     askVehicleIdButtons: [string, string, string];
     resumeVehicleIdBody: (name: string) => string;
     onboardingComplete: (name: string, vehicleSummary: string) => string;
+    // Guided AI intake (the interpreter read more than the step asked for):
+    // the name is still needed, but what they already said is kept.
+    askNameKeepRequest: () => string;
+    // Profile saved and the vehicle came in the same message — no buttons.
+    profileSaved: (name: string) => string;
+    // A part was requested before any vehicle is on file.
+    needVehicleFirstBody: (name: string) => string;
   };
   manual: {
     askModel: (make: string) => string;
@@ -371,6 +378,13 @@ const pt: Messages = {
       `✅ Ficaste registado na *Rede Peças*, ${name}! 🎉\n\n` +
       `${vehicleSummary}\n\n` +
       `Como posso ajudar-te hoje? Diz-me que peça precisas e vou já procurar no nosso stock. 👇`,
+    askNameKeepRequest: () =>
+      `Anotei o teu pedido 📝\n\nAntes de continuarmos, *como te chamas?* 👇`,
+    profileSaved: (name) =>
+      `✅ *Perfil criado com sucesso, ${name}!*\n\nDa próxima vez que nos contactares já te reconheço. 😊`,
+    needVehicleFirstBody: (name) =>
+      `Anotei o teu pedido, ${name} 📝\n\n` +
+      `Primeiro preciso de identificar o teu veículo. Escreve a marca, o modelo e o ano (ex.: _Toyota Hilux 2015_) ou escolhe uma opção 👇`,
   },
   /**
    * Manual vehicle-entry wizard — the make/model/year/engine-number step
@@ -991,6 +1005,13 @@ const en: Messages = {
       `${vehicleSummary}\n\n` +
       `What product do you need today?\n\n` +
       `Just tell me naturally — I'll handle the rest. 👇`,
+    askNameKeepRequest: () =>
+      `Got your request 📝\n\nBefore we continue, *what's your name?* 👇`,
+    profileSaved: (name) =>
+      `✅ *You're all set, ${name}!*\n\nNext time you message us, I'll already know who you are. 😊`,
+    needVehicleFirstBody: (name) =>
+      `Got your request, ${name} 📝\n\n` +
+      `First I need to identify your vehicle. Type the make, model and year (e.g. _Toyota Hilux 2015_) or pick an option 👇`,
   },
   /**
    * Manual vehicle-entry wizard — the make/model/year/engine-number step

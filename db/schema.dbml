@@ -351,3 +351,23 @@ Table ai_budget_alerts {
     (month_key, threshold_pct) [unique]
   }
 }
+
+Table ai_settings {
+  id int [pk, default: 1, note: 'single row, CHECK (id = 1)']
+  enabled boolean [not null, default: true]
+  monthly_budget_usd numeric(10,2) [not null, default: 30]
+  alert_thresholds "int[]" [not null, default: '{80,90,100}']
+  model text [not null, default: 'claude-haiku-5-5']
+  updated_by int [ref: > admin_users.id]
+  updated_at timestamptz [not null, default: `NOW()`]
+  Note: 'AI controls edited from the admin panel; seeded from AI_* env defaults'
+}
+
+Table ai_credit_balances {
+  id serial [pk]
+  balance_usd numeric(10,2) [not null]
+  as_of timestamptz [not null, default: `NOW()`]
+  set_by int [ref: > admin_users.id]
+  created_at timestamptz [not null, default: `NOW()`]
+  Note: 'Anthropic prepaid credit typed in by an admin; latest row is current'
+}

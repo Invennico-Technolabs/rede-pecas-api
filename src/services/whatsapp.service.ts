@@ -8,6 +8,33 @@ import { resolveCatalogImagePath } from './storage.service.js';
 
 const WHATSAPP_API_URL = `${config.whatsapp.graphApiUrl}/${config.whatsapp.phoneNumberId}/messages`;
 
+const DRY_RUN_OUTBOX = 'storage/dry-run/outbox.jsonl';
+let dryRunCounter = 0;
+
+/**
+ * Every POST to the Cloud API /messages endpoint goes through here. In
+ * dry-run mode (WHATSAPP_DRY_RUN=true, local only) nothing reaches Meta: the
+ * payload is appended to storage/dry-run/outbox.jsonl — which
+ * scripts/agent-replay.js reads to print the transcript and resolve taps —
+ * and a fake success response with a message id is returned, so prompt-id
+ * tracking (saveActivePromptId) behaves exactly as live.
+ */
+async function graphFetch(url: string, init: RequestInit): Promise<Response> {
+  if (!config.whatsapp.dryRun) return fetch(url, init);
+
+  const payload = JSON.parse(String(init.body ?? '{}'));
+  const id = `dryrun.${Date.now()}.${++dryRunCounter}`;
+  // Read receipts / typing indicators have no recipient — nothing to record.
+  if (payload.to) {
+    fs.mkdirSync('storage/dry-run', { recursive: true });
+    fs.appendFileSync(DRY_RUN_OUTBOX, JSON.stringify({ id, at: new Date().toISOString(), to: payload.to, payload }) + '\n');
+  }
+  return new Response(JSON.stringify({ messaging_product: 'whatsapp', messages: [{ id }] }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
 const INTERACTIVE_BODY_LIMIT = 1024;
 
 /**
@@ -46,7 +73,7 @@ export async function sendWhatsAppMessage(phone: string, text: string): Promise<
   logger.debug(`[TEST-CAPTURE] text -> ${phone}: ${text}`);
   await appendChatMessage(phone, 'out', text);
   try {
-    const response = await fetch(WHATSAPP_API_URL, {
+    const response = await graphFetch(WHATSAPP_API_URL, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${config.whatsapp.token}`,
@@ -82,7 +109,7 @@ export async function sendWhatsAppLocationRequest(phone: string, body: string): 
   logger.debug(`[TEST-CAPTURE] location-request -> ${phone}: ${body}`);
   await appendChatMessage(phone, 'out', body);
   try {
-    const response = await fetch(WHATSAPP_API_URL, {
+    const response = await graphFetch(WHATSAPP_API_URL, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${config.whatsapp.token}`,
@@ -123,7 +150,7 @@ export async function sendWhatsAppImage(phone: string, mediaId: string, caption:
   logger.debug(`[TEST-CAPTURE] image -> ${phone}: ${caption}`);
   await appendChatMessage(phone, 'out', `[image] ${caption}`);
   try {
-    const response = await fetch(WHATSAPP_API_URL, {
+    const response = await graphFetch(WHATSAPP_API_URL, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${config.whatsapp.token}`,
@@ -156,7 +183,7 @@ export async function sendWhatsAppImage(phone: string, mediaId: string, caption:
  */
 export async function sendTypingIndicator(messageId: string): Promise<void> {
   try {
-    const response = await fetch(WHATSAPP_API_URL, {
+    const response = await graphFetch(WHATSAPP_API_URL, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${config.whatsapp.token}`,
@@ -184,6 +211,8 @@ export async function sendTypingIndicator(messageId: string): Promise<void> {
  * downloads the file, and returns it as a base64 string, or null on any failure.
  */
 export async function downloadWhatsAppMedia(mediaId: string): Promise<string | null> {
+  // Dry-run media ids are fake — there's nothing at Meta to download.
+  if (config.whatsapp.dryRun) return null;
   try {
     const metaRes = await fetch(`${config.whatsapp.graphApiUrl}/${mediaId}`, {
       headers: { Authorization: `Bearer ${config.whatsapp.token}` },
@@ -248,7 +277,7 @@ export async function sendWhatsAppButtons(
   await appendChatMessage(phone, 'out', `${body} [${buttons.join(' / ')}]`);
 
   try {
-    const response = await fetch(WHATSAPP_API_URL, {
+    const response = await graphFetch(WHATSAPP_API_URL, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${config.whatsapp.token}`,
@@ -304,7 +333,7 @@ export async function sendWhatsAppList(
   await appendChatMessage(phone, 'out', `${body} [list: ${buttonText}]`);
 
   try {
-    const response = await fetch(WHATSAPP_API_URL, {
+    const response = await graphFetch(WHATSAPP_API_URL, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${config.whatsapp.token}`,
@@ -340,6 +369,8 @@ export interface WhatsAppCarouselCard {
  * product/service images work on WhatsApp even when `APP_URL` is localhost.
  */
 export async function uploadCatalogImageToMeta(relativeUrl: string): Promise<string | null> {
+  // Dry-run never uploads to Meta; callers fall back to the list layout.
+  if (config.whatsapp.dryRun) return null;
   const match = relativeUrl.match(/^\/v1\/media\/catalog\/(products|services)\/([^/?#]+)$/);
   if (!match) return null;
 
@@ -427,7 +458,7 @@ export async function sendWhatsAppCarousel(
   logger.debug(`[TEST-CAPTURE] carousel -> ${phone}: ${body} | cards=${cards.length}`);
   await appendChatMessage(phone, 'out', `${body} [carousel: ${cards.length} cards]`);
 
-  const response = await fetch(WHATSAPP_API_URL, {
+  const response = await graphFetch(WHATSAPP_API_URL, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${config.whatsapp.token}`,
@@ -514,7 +545,7 @@ export async function sendWhatsAppTemplate(
   logger.debug(`[TEST-CAPTURE] template(${opts.templateName}) -> ${phone}`);
 
   try {
-    const response = await fetch(WHATSAPP_API_URL, {
+    const response = await graphFetch(WHATSAPP_API_URL, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${config.whatsapp.token}`,

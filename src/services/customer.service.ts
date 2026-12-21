@@ -82,9 +82,17 @@ export async function resolveMessages(phone: string) {
 
 /**
  * Loads an existing customer by phone, caching their first name into the
- * session, or starts pre-registration and sends the welcome message for a brand-new one.
+ * session, or starts pre-registration for a brand-new one. By default a new
+ * customer gets the welcome message and null is returned (their first
+ * message has been answered). With `welcome: false` — the sales agent is
+ * about to read a first message that carries real content, e.g. "Olá, sou a
+ * Marta, preciso de…" — no welcome is sent and the new row is returned, so
+ * that content is processed instead of thrown away.
  */
-export async function getOrCreateCustomer(phone: string): Promise<Customer | null> {
+export async function getOrCreateCustomer(
+  phone: string,
+  opts: { welcome?: boolean } = {}
+): Promise<Customer | null> {
   const customer = await getAndUpdateCustomer(phone);
   if (customer) {
     if (customer.name) await saveCustomerName(phone, customer.name.split(' ')[0]);
@@ -93,6 +101,9 @@ export async function getOrCreateCustomer(phone: string): Promise<Customer | nul
 
   await createCustomerPreRegistration(phone, 'awaiting_name');
   await markSessionActive(phone);
+  if (opts.welcome === false) {
+    return getAndUpdateCustomer(phone);
+  }
   await sendWelcome(phone);
   return null;
 }

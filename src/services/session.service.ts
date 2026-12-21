@@ -318,7 +318,47 @@ export interface DeferredPartRequest {
   customerText: string;
   customerName: string;
   productNames?: string[] | null; // already extracted by Claude, reused after the vehicle pick
+  // Part type the customer already stated ("…in OEM") — the search then runs
+  // straight away instead of asking the part-type question.
+  partType?: string | null;
 }
+
+/**
+ * Remembers how the customer named each part ("filtro de ar") for the
+ * English catalog term searched ("air filter"), so lists and notices show
+ * their words, not the search term. Merged with what's already stored.
+ */
+export async function savePartLabels(phone: string, labels: Record<string, string>): Promise<void> {
+  const existing = (await getJSON<Record<string, string>>(`partLabels:${phone}`)) ?? {};
+  const merged = { ...existing };
+  for (const [term, label] of Object.entries(labels)) merged[term.toLowerCase()] = label;
+  await setJSON(`partLabels:${phone}`, merged);
+}
+
+/** The customer's own name for a searched part term, or the term itself. */
+export async function displayPart(phone: string, term: string): Promise<string> {
+  const labels = await getJSON<Record<string, string>>(`partLabels:${phone}`);
+  return labels?.[term.toLowerCase()] ?? term;
+}
+
+/** A vehicle the customer described before giving their name — applied once the name is in. */
+export interface PendingVehicleIntake {
+  make: string;
+  model: string | null;
+  year: string | null;
+  engine: string | null;
+}
+
+/** Holds a vehicle described before the name, so it isn't asked for again after. */
+export const savePendingVehicleIntake = (phone: string, vehicle: PendingVehicleIntake): Promise<void> =>
+  setJSON(`pendingVehicleIntake:${phone}`, vehicle);
+
+/** The vehicle described before the name, if any. */
+export const getPendingVehicleIntake = (phone: string): Promise<PendingVehicleIntake | null> =>
+  getJSON(`pendingVehicleIntake:${phone}`);
+
+/** Forgets the vehicle described before the name. */
+export const clearPendingVehicleIntake = (phone: string): Promise<void> => deleteKey(`pendingVehicleIntake:${phone}`);
 
 /**
  * Holds a typed part request while the customer is asked which vehicle it's

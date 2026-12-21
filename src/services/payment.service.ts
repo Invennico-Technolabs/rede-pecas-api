@@ -279,18 +279,28 @@ export async function processPaymentProof(
     }
   }
 
-  if (!extracted || extracted.valid === false) {
+  // Reject only what the customer can actually fix: a file we couldn't
+  // download, or one Claude looked at and judged not a valid proof. When the
+  // AI couldn't check it at all (monthly budget reached, Anthropic down),
+  // `extracted` is null — rejecting then would block every payment, so the
+  // proof goes to the admins unverified; they approve/reject every proof by
+  // hand anyway.
+  if (!fileBase64 || extracted?.valid === false) {
     logger.info(
-      `[PAYMENT] Rejected proof for order ${number} from ${phone}: ${extracted?.reason || 'could not download/read file'}`
+      `[PAYMENT] Rejected proof for order ${number} from ${phone}: ${extracted?.reason || 'could not download file'}`
     );
     await updateOrderStatus(number, 'awaiting_payment_proof');
     await sendReply(phone, messages.payment.proofInvalid());
     return true;
   }
 
-  logger.info(
-    `[PAYMENT] Proof extracted for order ${number}: amount=${extracted.amount} date=${extracted.date} reference=${extracted.reference}`
-  );
+  if (extracted) {
+    logger.info(
+      `[PAYMENT] Proof extracted for order ${number}: amount=${extracted.amount} date=${extracted.date} reference=${extracted.reference}`
+    );
+  } else {
+    logger.warn(`[PAYMENT] Proof for order ${number} not AI-checked (AI unavailable) — forwarding to admins for manual review`);
+  }
 
   await db.query(
     `UPDATE orders

@@ -69,6 +69,24 @@ const SEARCH_CANDIDATE_LIMIT = 50;
 // Aggregates every compatible-vehicle fit of product `p` into `vf.fits`, for
 // the in-app anyFitMatches check — shared by the in-stock and out-of-stock
 // (waitlist) searches so both apply the same vehicle compatibility rule.
+/**
+ * ORDER BY prefix that puts products registered to the customer's make first
+ * (`$makeParam` = the make, or NULL for no vehicle). The vehicle check itself
+ * (model, year, universal fits) still runs in code on the fetched rows —
+ * this only makes sure the SEARCH_CANDIDATE_LIMIT cut keeps the relevant
+ * ones: before it, a common part like "air filter" matched 50+ products for
+ * every brand, the 50 cheapest were kept, and the one that fits the
+ * customer's car could be cut before the vehicle filter ever saw it.
+ */
+function makeFitRank(makeParam: string): string {
+  return `(CASE WHEN ${makeParam}::text IS NOT NULL AND EXISTS (
+        SELECT 1 FROM product_vehicles pvr
+        WHERE pvr.product_id = p.id
+          AND (lower(pvr.vehicle_make) LIKE '%' || lower(${makeParam}::text) || '%'
+            OR lower(${makeParam}::text) LIKE '%' || lower(pvr.vehicle_make) || '%')
+      ) THEN 0 ELSE 1 END)`;
+}
+
 const VEHICLE_FITS_LATERAL = `
     LEFT JOIN LATERAL (
       SELECT json_agg(json_build_object(
@@ -200,11 +218,16 @@ export async function searchProductsInInventory({
       AND ($3::text IS NULL OR p.subcategory = $3)
       AND ($4::text IS NULL OR p.product_type IS NULL OR p.product_type = $4)
     ORDER BY
+      ${makeFitRank('$5')},
+      -- The searched phrase in the product NAME beats a synonym-only match:
+      -- "air filter" must list Air Filter before "Filter of Cabin" (whose
+      -- synonyms say "cabin air filter").
+      (CASE WHEN p.name ILIKE '%' || $1 || '%' THEN 0 ELSE 1 END),
       ps.price ASC,
       s.rating DESC
     LIMIT ${SEARCH_CANDIDATE_LIMIT}
     `,
-    [part, excludeProductIds?.length ? excludeProductIds : null, subcategory ?? null, productType ?? null]
+    [part, excludeProductIds?.length ? excludeProductIds : null, subcategory ?? null, productType ?? null, vehicle?.make ?? null]
   );
 
   const compatible = vehicle
@@ -460,9 +483,9 @@ export async function findZeroQuantityProductMatch({
        AND p.active = true
        AND p.search_vector @@ ${AND_TSQUERY}
        AND ($2::text IS NULL OR p.product_type IS NULL OR p.product_type = $2)
-     ORDER BY ps.updated_at DESC
+     ORDER BY ${makeFitRank('$3')}, ps.updated_at DESC
      LIMIT ${SEARCH_CANDIDATE_LIMIT}`,
-    [part, productType ?? null]
+    [part, productType ?? null, vehicle?.make ?? null]
   );
 
   const match = vehicle

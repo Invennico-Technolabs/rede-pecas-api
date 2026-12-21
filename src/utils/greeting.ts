@@ -2,6 +2,23 @@ export const GREETING_PATTERN_EN = /^(hi|hello|hey+|yo|good\s*(morning|afternoon
 export const GREETING_PATTERN_PT = /^(oi|ol[aá]|e\s*a[ií]|bom\s*dia|boa\s*tarde|boa\s*noite|tudo\s*bem|como\s*est[aá]s?)\b/i;
 export const GREETING_PATTERN = new RegExp(`(${GREETING_PATTERN_EN.source})|(${GREETING_PATTERN_PT.source})`, 'i');
 
+// Greeting/filler words a bare greeting can be made of. Unicode-aware
+// boundaries instead of \b — JS's \b treats "á" as a non-word character, so
+// /olá\b/ never matches the end of "Olá".
+const GREETING_WORDS =
+  /(?<![\p{L}\p{N}])(hi|hello|hey+|yo|good\s*(morning|afternoon|evening|day)|oi|ol[aá]|e\s*a[ií]|bom\s*dia|boa\s*tarde|boa\s*noite|tudo\s*bem|como\s*est[aá]s?|xico|pe[cç]as|rede)(?![\p{L}\p{N}])/giu;
+
+/**
+ * True when a message is ONLY a greeting ("Olá", "Bom dia, tudo bem?",
+ * "Hi 👋") — nothing left once the greeting words, punctuation and emoji are
+ * removed. Unlike GREETING_PATTERN (a prefix match), "Olá, sou a Marta" is
+ * not a bare greeting: it carries a name that must not be thrown away.
+ */
+export function isBareGreeting(text: string): boolean {
+  const rest = text.replace(GREETING_WORDS, '').replace(/[^\p{L}\p{N}]/gu, '');
+  return rest.length === 0 && text.trim().length > 0;
+}
+
 // PT/EN signal words — no longer used to pick the conversation language
 // (that's the customer's explicit choice, see customerService.resolveLocale);
 // still used by humanize.service.ts to catch a rewrite in the wrong language.
