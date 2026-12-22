@@ -120,7 +120,7 @@ export async function importProductsBatch(
              volume_liters = EXCLUDED.volume_liters,
              specification = EXCLUDED.specification,
              interval_km = EXCLUDED.interval_km,
-             image_url = EXCLUDED.image_url,
+             image_url = COALESCE(EXCLUDED.image_url, products.image_url),
              active = true,
              updated_at = NOW()
            RETURNING id`,

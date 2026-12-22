@@ -1,9 +1,8 @@
 import { logger } from '../config/logger.js';
-import { getOrderByNumber, getLatestOrderByStatus, getOrderAmount } from '../models/order.model.js';
+import { getOrderByNumber, getOrderAmount } from '../models/order.model.js';
 import { getCustomerByPhone, Customer } from '../models/customer.model.js';
-import { getAllAdmins } from '../models/adminUser.model.js';
 import { createAlert } from '../models/alert.model.js';
-import { sendWhatsAppMessage } from './whatsapp.service.js';
+import { notifyAdminsWithTemplate } from './whatsapp.service.js';
 import { sendReply } from './reply.service.js';
 import { resolveMessages } from './customer.service.js';
 import { formatPrice, formatAddressWithMap } from '../utils/helpers.js';
@@ -52,14 +51,14 @@ async function notifyAdminsAndAckCustomer(order: any, customer: Customer | null)
 
   await createAlert('order_status_request', order.number, message);
 
-  const admins = await getAllAdmins();
-  for (const admin of admins) {
-    try {
-      await sendWhatsAppMessage(admin.phone, message);
-    } catch (error: any) {
-      logger.error(`[ORDER STATUS] Error notifying admin ${admin.phone} for order ${order.number}`, error);
-    }
-  }
+  await notifyAdminsWithTemplate(
+    {
+      templateName: 'admin_general_alert',
+      bodyParams: ['Order Status Request', order.number, `${customerName} (${order.customer_phone}) — ${order.status}`],
+      fallbackText: message,
+    },
+    `order status ${order.number}`
+  );
 
   const messages = await resolveMessages(order.customer_phone);
   await sendReply(order.customer_phone, messages.order.statusRequestAck());
@@ -81,24 +80,5 @@ export async function processOrderStatusButton(phone: string, buttonReplyId: str
   }
 
   const customer = await getCustomerByPhone(phone);
-  await notifyAdminsAndAckCustomer(order, customer);
-}
-
-/**
- * Handles the "order status"/"where is my order" keyword — always resolves
- * to the customer's most recent approved order, never asking for an order
- * number.
- */
-export async function handleOrderStatusRequest(phone: string, customer: Customer): Promise<void> {
-  const latest = await getLatestOrderByStatus(phone, ['approved']);
-  if (!latest) {
-    const messages = await resolveMessages(phone);
-    await sendReply(phone, messages.order.statusNotFound());
-    return;
-  }
-
-  const order = await getOrderByNumber(latest.number);
-  if (!order) return;
-
   await notifyAdminsAndAckCustomer(order, customer);
 }

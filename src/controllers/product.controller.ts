@@ -1,9 +1,12 @@
+import path from 'path';
 import { Request, Response } from 'express';
 import { catchAsync } from '../utils/catchAsync.js';
 import { ApiError } from '../utils/ApiError.js';
+import { db } from '../config/db.js';
 import * as productService from '../services/product.service.js';
 import { getAllProducts, getProductByIdAnyStatus, updateProduct, hardDeleteProduct, Product } from '../models/product.model.js';
 import { resolveSupplierForProductEdit } from '../models/supplier.model.js';
+import { saveCatalogImage } from '../services/storage.service.js';
 
 /**
  * Backs the admin product-list endpoint — returns every product row (any
@@ -225,4 +228,98 @@ export const downloadInventoryTemplateHandler = catchAsync(async (req: Request, 
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   res.setHeader('Content-Disposition', 'attachment; filename="inventory-template.xlsx"');
   res.send(file);
+});
+
+/**
+ * Backs `POST /v1/admin/products/:id/image` — saves an uploaded JPEG/PNG/WebP
+ * image to disk, updates `products.image_url`, and returns the refreshed product.
+ */
+export const uploadProductImageHandler = catchAsync(async (req: Request, res: Response) => {
+  const id = Number(req.params.id);
+  const existing = await getProductByIdAnyStatus(id);
+  if (!existing) throw new ApiError(404, `Product ${id} not found`);
+  if (!req.file) throw new ApiError(400, 'Image file is required (field name: image).');
+
+  let saved: { url: string };
+  try {
+    saved = saveCatalogImage('products', id, req.file.buffer, existing.image_url);
+  } catch (err: any) {
+    if (err?.message === 'UNSUPPORTED_IMAGE_FORMAT') {
+      throw new ApiError(400, 'Unsupported image format. Allowed formats: JPEG, PNG, WebP.');
+    }
+    throw err;
+  }
+
+  await updateProduct(id, { image_url: saved.url });
+  const updated = await getProductByIdAnyStatus(id);
+
+  res.status(200).json({
+    success: true,
+    message: `Product ${id} image updated.`,
+    code: 200,
+    data: updated,
+    meta: { timestamp: new Date().toISOString() },
+  });
+});
+
+function normalizeSku(value: string): string {
+  return value.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+/**
+ * Backs `POST /v1/admin/products/images/bulk` — matches uploaded image filenames
+ * strictly against product SKU (`products.reference`, normalized alphanumerically),
+ * saves valid JPEG/PNG/WebP files, and updates `products.image_url` in batch.
+ */
+export const bulkUploadProductImagesHandler = catchAsync(async (req: Request, res: Response) => {
+  const files = (req.files as Express.Multer.File[] | undefined) ?? [];
+  if (!files.length) throw new ApiError(400, 'At least one image file is required (field name: images).');
+
+  const { rows } = await db.query<{ id: number; reference: string; image_url: string | null }>(
+    'SELECT id, reference, image_url FROM products'
+  );
+
+  const bySku = new Map<string, { id: number; reference: string; image_url: string | null }>();
+  for (const row of rows) {
+    const key = normalizeSku(row.reference);
+    if (key) bySku.set(key, row);
+  }
+
+  const matched: { filename: string; reference: string; imageUrl: string }[] = [];
+  const unmatched: { filename: string; reason: 'sku_not_found' | 'unsupported_format' }[] = [];
+
+  for (const file of files) {
+    const stem = path.parse(file.originalname).name;
+    const product = bySku.get(normalizeSku(stem));
+    if (!product) {
+      unmatched.push({ filename: file.originalname, reason: 'sku_not_found' });
+      continue;
+    }
+
+    try {
+      const saved = saveCatalogImage('products', product.id, file.buffer, product.image_url);
+      await db.query('UPDATE products SET image_url = $1, updated_at = NOW() WHERE id = $2', [saved.url, product.id]);
+      product.image_url = saved.url;
+      matched.push({ filename: file.originalname, reference: product.reference, imageUrl: saved.url });
+    } catch (err: any) {
+      if (err?.message === 'UNSUPPORTED_IMAGE_FORMAT') {
+        unmatched.push({ filename: file.originalname, reason: 'unsupported_format' });
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  res.status(200).json({
+    success: true,
+    message: `Processed ${files.length} image(s): ${matched.length} matched, ${unmatched.length} unmatched.`,
+    code: 200,
+    data: {
+      matchedCount: matched.length,
+      unmatchedCount: unmatched.length,
+      matched,
+      unmatched,
+    },
+    meta: { timestamp: new Date().toISOString() },
+  });
 });

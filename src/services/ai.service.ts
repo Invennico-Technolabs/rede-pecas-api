@@ -1,11 +1,11 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { config } from "../config/config.js";
 import { logger } from "../config/logger.js";
+import { isAiBudgetAvailable, recordAiUsage } from "./aiUsage.service.js";
+import { thinkingOff, responseText } from "../utils/claude.js";
+import { getAiSettings } from "./aiSettings.service.js";
 
 const anthropic = new Anthropic({ apiKey: config.anthropic.apiKey });
-
-const VISION_MODEL = "claude-haiku-4-5-20251001";
-const EXTRACTION_MODEL = "claude-haiku-4-5-20251001";
 
 export interface VisionData {
   document: boolean;
@@ -51,8 +51,15 @@ function normalizeVisionData(parsed: Record<string, unknown>): VisionData {
  */
 export async function extractDataWithClaudeVision(imageBase64: string): Promise<VisionData | null> {
   try {
+    if (!(await isAiBudgetAvailable())) {
+      logger.warn('[AI] Monthly budget reached; skipping Vision document extraction.');
+      return null;
+    }
+
+    const { model } = await getAiSettings();
     const response = await anthropic.messages.create({
-      model: VISION_MODEL,
+      model,
+      ...thinkingOff(model),
       max_tokens: 1024,
       messages: [{
         role: "user",
@@ -129,7 +136,9 @@ IMPORTANT RULES:
       }]
     });
 
-    const text = response.content[0].type === 'text' ? response.content[0].text.trim() : '';
+    const text = responseText(response.content).trim();
+
+    void recordAiUsage({ model, callType: 'vision_vehicle_doc', usage: response.usage });
 
     try {
       const parsed = JSON.parse(text.replace(/```json|```/g, "").trim());
@@ -162,8 +171,15 @@ export async function extractPaymentProofData(
   mediaType: 'image' | 'document'
 ): Promise<PaymentProofData | null> {
   try {
+    if (!(await isAiBudgetAvailable())) {
+      logger.warn('[AI] Monthly budget reached; skipping Vision document extraction.');
+      return null;
+    }
+
+    const { model } = await getAiSettings();
     const response = await anthropic.messages.create({
-      model: VISION_MODEL,
+      model,
+      ...thinkingOff(model),
       max_tokens: 512,
       messages: [{
         role: "user",
@@ -209,7 +225,9 @@ IMPORTANT RULES:
       }]
     });
 
-    const text = response.content[0].type === 'text' ? response.content[0].text.trim() : '';
+    const text = responseText(response.content).trim();
+
+    void recordAiUsage({ model, callType: 'vision_payment_proof', usage: response.usage });
 
     try {
       return JSON.parse(text.replace(/```json|```/g, "").trim()) as PaymentProofData;
@@ -220,121 +238,5 @@ IMPORTANT RULES:
   } catch (error: any) {
     logger.error(`Claude Vision payment-proof error: ${error.message}`);
     throw error;
-  }
-}
-
-/**
- * Sends a customer's free-text search message to Claude Haiku and parses
- * back each distinct part/product mentioned, as short phrases suitable for
- * the existing full-text search — the one deliberate exception to this
- * codebase's "no conversational AI in the message pipeline" rule alongside
- * `validation.service.ts`'s `validateFreeText` (see CLAUDE.md): a single-shot
- * judgment call, no history, no system prompt, no JSON action dispatch.
- * Returns an EMPTY array when the message isn't a part request at all
- * (greeting, yes/no, a delivery question, a name/NIF/address typed after its
- * prompt expired…) — the caller must not search then. Fails OPEN by
- * returning null on any network/API error or unparseable response, so the
- * caller falls back to treating the whole message as one single-product
- * search rather than ever blocking a search on an Anthropic outage.
- */
-export async function extractProductNames(customerText: string): Promise<string[] | null> {
-  try {
-    const response = await anthropic.messages.create({
-      model: EXTRACTION_MODEL,
-      max_tokens: 300,
-      messages: [{
-        role: "user",
-        content: `A customer sent this WhatsApp message to an auto-parts store: "${customerText}"
-
-Identify each DISTINCT part/product they're asking for, as a short search phrase suitable for a
-parts-catalog full-text search (e.g. "filtro de óleo", "pastilhas de travão dianteiras") — not a
-rewrite of the whole message, not synonyms, no invented parts they didn't mention. If the message
-names only one product, respond with an array containing just that one phrase. A bare part name,
-part reference/code (e.g. "W712/75", "90915-YZZD2") or brand+part counts as a request.
-
-If the message is NOT asking for a part or product — e.g. a greeting, thanks, a yes/no answer, a
-question about delivery, payment, prices in general, opening hours or an order, a person's name,
-an address, a tax number (NIF), or small talk — respond with an EMPTY array: {"products": []}.
-
-Respond ONLY with valid JSON, no additional text:
-{"products": ["phrase1", "phrase2", ...]}`,
-      }],
-    });
-
-    const text = response.content[0].type === 'text' ? response.content[0].text.trim() : '';
-
-    try {
-      const parsed = JSON.parse(text.replace(/```json|```/g, "").trim());
-      if (!Array.isArray(parsed.products)) {
-        logger.error(`Product-extraction JSON has no products array: ${text}`);
-        return null;
-      }
-      // [] is a real answer — "this message isn't a part request" — and the
-      // caller must NOT search on it.
-      return parsed.products.map((p: any) => String(p).trim()).filter((p: string) => p.length > 0);
-    } catch {
-      logger.error(`Error parsing product-extraction model JSON: ${text}`);
-      return null;
-    }
-  } catch (error: any) {
-    logger.error(`Claude product-extraction error: ${error.message}`);
-    return null;
-  }
-}
-
-export interface ExtractedVehicleDetails {
-  make: string | null;
-  model: string | null;
-  year: string | null;
-}
-
-/**
- * Pulls the vehicle make, model and year out of a customer's reply during
- * manual vehicle entry — so "Toyota Corolla ano 2009 motor 2ZR" typed at the
- * make prompt fills all three fields instead of being stored whole as the
- * make. Same single-shot shape as `extractProductNames`: no history, JSON
- * only, and the caller validates every value. Engine codes ("2ZR") are
- * deliberately not extracted — they aren't the engine number the wizard
- * asks for. Fails OPEN by returning null on any API/parse error, so the
- * caller falls back to treating the whole reply as the current step's field.
- */
-export async function extractVehicleDetails(customerText: string): Promise<ExtractedVehicleDetails | null> {
-  try {
-    const response = await anthropic.messages.create({
-      model: EXTRACTION_MODEL,
-      max_tokens: 150,
-      messages: [{
-        role: "user",
-        content: `A customer is telling an auto-parts store which vehicle they drive, and wrote: "${customerText}"
-
-Extract only what they actually stated:
-- "make": the manufacturer/brand (e.g. "Toyota", "Hyundai"), properly capitalized.
-- "model": the model name without the make (e.g. "Corolla", "Hilux", "i20").
-- "year": the 4-digit manufacturing year (e.g. "2009").
-
-Use null for anything not stated — never guess or infer a missing field. Ignore engine codes,
-engine sizes and filler words ("ano", "motor", "o meu carro é…").
-
-Respond ONLY with valid JSON, no additional text:
-{"make": "..." or null, "model": "..." or null, "year": "..." or null}`,
-      }],
-    });
-
-    const text = response.content[0].type === 'text' ? response.content[0].text.trim() : '';
-
-    try {
-      const parsed = JSON.parse(text.replace(/```json|```/g, "").trim());
-      const clean = (value: unknown): string | null => {
-        const s = value == null ? '' : String(value).trim();
-        return s.length ? s : null;
-      };
-      return { make: clean(parsed.make), model: clean(parsed.model), year: clean(parsed.year) };
-    } catch {
-      logger.error(`Error parsing vehicle-extraction model JSON: ${text}`);
-      return null;
-    }
-  } catch (error: any) {
-    logger.error(`Claude vehicle-extraction error: ${error.message}`);
-    return null;
   }
 }

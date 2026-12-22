@@ -4,14 +4,11 @@ import { ApiError } from '../utils/ApiError.js';
 import {
   searchProductsInInventory,
   addToProductWaitlist,
-  findZeroQuantityProductMatch,
   getProductById,
   getProductByIdAnyStatus,
-  getMatchingServicesForProduct,
   decrementOfferStock,
   Product
 } from '../models/product.model.js';
-import { Service } from '../models/service.model.js';
 import {
   importProductsBatch,
   ImportItem,
@@ -19,8 +16,6 @@ import {
 } from '../models/supplier.model.js';
 import {
   createOrder,
-  createMultiItemOrder,
-  addServiceToOrder,
   generateOrderNumber,
   updateOrderStatus,
   getOrderByNumber,
@@ -38,13 +33,10 @@ import {
 } from '../models/order.model.js';
 import { getCustomerVehicles } from '../models/vehicle.model.js';
 import { getCustomerByPhone } from '../models/customer.model.js';
-import { getAllAdmins } from '../models/adminUser.model.js';
 import { resolveMessages, resolveLocale } from './customer.service.js';
-import { sendWhatsAppMessage, sendWhatsAppButtons, sendWhatsAppImage } from './whatsapp.service.js';
-import { createAlert } from '../models/alert.model.js';
+import { sendWhatsAppMessage, notifyAdminsWithTemplate } from './whatsapp.service.js';
 import { sendReply, sendReplyButtons, sendReplyList } from './reply.service.js';
 import { extractBoldTerms } from './humanize.service.js';
-import { extractProductNames } from './ai.service.js';
 import { generateProformaPDF, sendProformaWhatsApp } from './pdf.service.js';
 import { askPaymentMethod } from './payment.service.js';
 import { startOrderProfileCapture } from './orderProfile.service.js';
@@ -52,38 +44,19 @@ import {
   savePendingOptions,
   clearPendingOptions,
   savePendingWaitlistOffer,
-  savePendingSupplierInquiryOffer,
-  clearPendingSupplierInquiryOffer,
-  saveAwaitingSupplierInquiryDetails,
-  clearAwaitingSupplierInquiryDetails,
-  SupplierInquiry,
   clearPendingWaitlistOffer,
-  savePendingServiceOffer,
-  clearPendingServiceOffer,
   savePendingStockUnavailableOffer,
   clearPendingStockUnavailableOffer,
   savePendingRestockOrderOffer,
   clearPendingRestockOrderOffer,
-  getChosenVehicle,
-  savePendingBasket,
-  getPendingBasket,
-  clearPendingBasket,
   savePendingAlternativeOffer,
   getPendingAlternativeOffer,
   clearPendingAlternativeOffer,
   savePendingAlternativeResolution,
   getPendingAlternativeResolution,
   clearPendingAlternativeResolution,
-  savePendingPartTypeChoice,
-  clearPendingPartTypeChoice,
-  savePendingBasketWaitlistOffer,
-  clearPendingBasketWaitlistOffer,
-  PendingServiceOffer,
   PendingStockUnavailableOffer,
-  PendingBasket,
-  PendingBasketWaitlistOffer,
-  PendingAlternativeOffer,
-  PendingPartTypeChoice
+  PendingAlternativeOffer
 } from './session.service.js';
 import { formatPrice } from '../utils/helpers.js';
 import { t, getMessages } from '../i18n/messages.js';
@@ -98,365 +71,8 @@ async function resolveSearchVehicle(phone: string) {
   if (vehicles.length === 0) return null;
   if (vehicles.length === 1) return vehicles[0];
 
-  const chosenId = await getChosenVehicle(phone);
-  return vehicles.find((v) => v.id === chosenId) || vehicles[0];
-}
-
-/**
- * Runs the deterministic full-text inventory search for a part query,
- * scoped to the customer's resolved vehicle — the shared DB-search step
- * behind both a plain single-product search and each item of a multi-product basket search.
- */
-async function runProductSearch(phone: string, part: string, productType?: string | null) {
-  const vehicle = await resolveSearchVehicle(phone);
-  const options = await searchProductsInInventory({ part, vehicle, productType });
-  return { vehicle, options };
-}
-
-/**
- * Runs the deterministic full-text inventory search for the customer's
- * message, then either sends a WhatsApp list of matches, offers a waitlist
- * for an out-of-stock match, or reports no results found.
- */
-export async function searchAndRespond(phone: string, customerText: string, customerName: string, partType: string = ''): Promise<void> {
-  const messages = await resolveMessages(phone);
-  logger.info(`[PRODUCT SEARCH] ${phone} searching for: "${customerText}"`);
-  await sendReply(phone, messages.agent.checkingStock());
-
-  const { vehicle, options } = await runProductSearch(phone, customerText, partType || null);
-
-  if (!options || options.length === 0) {
-    logger.info(`[PRODUCT SEARCH] ${phone} no matches for "${customerText}"`);
-
-    const candidate = await findZeroQuantityProductMatch({ part: customerText, vehicle, productType: partType || null });
-    if (candidate) {
-      logger.info(`[PRODUCT SEARCH] ${phone} offering waitlist for out-of-stock match: ${candidate.name}`);
-      await sendReplyButtons(phone, messages.agent.noStockFound(), messages.agent.noStockFoundButtons);
-      await savePendingWaitlistOffer(phone, { productId: candidate.id, productName: candidate.name, query: customerText });
-    } else {
-      // Nothing at all matched — not even an out-of-stock listing — so
-      // there's no real product to waitlist against. Instead offer to have
-      // the team check with suppliers directly (processSupplierInquiryOffer).
-      await sendReplyButtons(phone, messages.agent.noStockFoundNoWaitlist(), messages.agent.supplierInquiryButtons);
-      await savePendingSupplierInquiryOffer(phone, { query: customerText });
-    }
-    return;
-  }
-
-  logger.info(`[PRODUCT SEARCH] ${phone} found ${options.length} match(es) for "${customerText}": ${options.map(o => o.name).join(', ')}`);
-
-  await savePendingOptions(phone, options);
-  // A single-product search still goes through the basket mechanism (with an
-  // already-empty queue) so its selection is summarized and turned into an
-  // order through the exact same path as a multi-item basket — see
-  // processBasketProductSelection/advanceBasket below.
-  await savePendingBasket(phone, { queue: [], items: [], partType, unmatched: [], currentQuery: customerText });
-
-  const body = vehicle
-    ? messages.agent.searchListBodyForVehicle(options.length, customerText, vehicle.make, vehicle.model, vehicle.year, customerName)
-    : messages.agent.searchListBody(options.length, customerText, customerName);
-  await sendReplyList(phone, body, messages.agent.searchListButton(), buildProductListRows(options));
-}
-
-/**
- * Starts a multi-product "basket" — one order that will end up holding every
- * product the customer named in a single message. Saves the queue of
- * still-to-resolve product-name phrases and searches the first one.
- */
-export async function startBasketSearch(phone: string, productNames: string[], customerName: string, partType: string = ''): Promise<void> {
-  const messages = await resolveMessages(phone);
-  await sendReply(phone, messages.agent.basketRequestSummary(productNames, customerName));
-  // Sent once for the whole basket — searchNextBasketItem deliberately
-  // doesn't repeat it per item, since items after the first are searched
-  // right after the customer's previous pick (or back-to-back when an item
-  // has no match), and a fresh "checking stock" each time reads as spam.
-  await sendReply(phone, messages.agent.checkingStock());
-
-  await savePendingBasket(phone, { queue: productNames, items: [], partType, unmatched: [] });
-  await searchNextBasketItem(phone, customerName);
-}
-
-// List-row id -> canonical products.product_type vocabulary. Fixed set —
-// WhatsApp List Messages need concrete rows, and there's no backing table
-// for this (a deliberate choice: kept simple since a 5th part type isn't
-// expected). Row ids stay fixed across locales; only the row title/
-// description text (messages.agent.partTypeRows) is translated.
-const PART_TYPE_ROW_TO_VALUE: Record<string, string> = {
-  oem: 'OEM',
-  aftermarket: 'Aftermarket',
-  new: 'New',
-  second_hand: 'Second Hand',
-};
-
-/**
- * Converts the fixed part-type catalog (messages.agent.partTypeRows) into
- * WhatsApp List Message rows, prefixing each row's id for reply routing.
- */
-function buildPartTypeListRows(rows: { id: string; title: string; description: string }[]): { id: string; title: string; description: string }[] {
-  return rows.map((row) => ({ id: `part_type_${row.id}`, title: row.title, description: row.description }));
-}
-
-/**
- * Turns a customer's free-text part request into the part-type question:
- * Claude splits it into part phrases, the phrases are held as the pending
- * part-type choice, and the OEM/Aftermarket/New/Used list is sent. Shared by
- * the controller's search fallback and the resumed request after a vehicle pick.
- */
-export async function beginPartTypeChoice(
-  phone: string,
-  customerText: string,
-  customerName: string,
-  // Already-extracted part phrases (the controller extracts before asking
-  // which vehicle); undefined means "extract now".
-  extracted?: string[] | null
-): Promise<void> {
-  const productNames = extracted !== undefined ? extracted : await extractProductNames(customerText);
-  await savePendingPartTypeChoice(phone, { productNames, customerText, customerName });
-  await sendPartTypePrompt(phone, productNames);
-}
-
-/**
- * Sends the one-time-per-order "what type of parts?" list, asked once
- * Claude has identified the part(s) from the customer's message and before
- * any search runs.
- */
-export async function sendPartTypePrompt(phone: string, productNames: string[] | null): Promise<void> {
-  const messages = await resolveMessages(phone);
-  const count = productNames?.length || 1;
-  const body = messages.agent.askPartTypeBody(count);
-  // preserve the bold type names so a humanized rewrite can't drift into the
-  // persona's generic "Parts, Accessories, Lubricants or Services" range.
-  await sendReplyList(
-    phone,
-    body,
-    messages.agent.askPartTypeButton(),
-    buildPartTypeListRows(messages.agent.partTypeRows),
-    { preserve: extractBoldTerms(body) }
-  );
-}
-
-/**
- * Handles the customer's reply to the part-type list: on a match, clears the
- * pending choice and runs the search (single- or multi-item) with the chosen
- * type; on anything else (a stray typed reply instead of a tap), re-sends
- * the same list rather than guessing or falling through to a fresh search.
- */
-export async function processPartTypeChoice(
-  phone: string,
-  listReplyId: string | null,
-  pending: PendingPartTypeChoice
-): Promise<boolean> {
-  const match = listReplyId?.match(/^part_type_(.+)$/);
-  const rowId = match ? match[1] : null;
-  const partType = rowId ? PART_TYPE_ROW_TO_VALUE[rowId] : undefined;
-
-  if (!partType) {
-    const messages = await resolveMessages(phone);
-    await sendReplyList(
-      phone,
-      messages.agent.partTypeNotUnderstood(),
-      messages.agent.askPartTypeButton(),
-      buildPartTypeListRows(messages.agent.partTypeRows)
-    );
-    return true;
-  }
-
-  await clearPendingPartTypeChoice(phone);
-
-  if (pending.productNames && pending.productNames.length > 1) {
-    await startBasketSearch(phone, pending.productNames, pending.customerName, partType);
-  } else {
-    // Search the extracted part phrase, not the raw message — search is
-    // all-words matching, so filler like "I need ... please" would otherwise
-    // fail every query. Falls back to the raw text if extraction failed.
-    const part = pending.productNames?.[0] ?? pending.customerText;
-    await searchAndRespond(phone, part, pending.customerName, partType);
-  }
-  return true;
-}
-
-/**
- * Pops the next queued product-name phrase off the basket, runs the shared
- * search, and either sends its results list (same UX as a plain single-
- * product search), or — if nothing matches at all — records it as unmatched
- * (with a waitlist-eligible candidate if one exists) and silently moves on
- * to the next queued item, without a per-item message. Once the whole
- * queue has been worked through, advanceBasket sends one consolidated
- * notice/waitlist-offer for everything that came back unmatched, instead of
- * repeating the same question once per failed item.
- */
-async function searchNextBasketItem(phone: string, customerName: string): Promise<void> {
-  const basket = await getPendingBasket(phone);
-  if (!basket || basket.queue.length === 0) return;
-
-  const [part, ...rest] = basket.queue;
-
-  const messages = await resolveMessages(phone);
-  logger.info(`[PRODUCT SEARCH][BASKET] ${phone} searching basket item: "${part}"`);
-
-  const { vehicle, options } = await runProductSearch(phone, part, basket.partType || null);
-
-  if (!options || options.length === 0) {
-    logger.info(`[PRODUCT SEARCH][BASKET] ${phone} no matches for "${part}"`);
-
-    const candidate = await findZeroQuantityProductMatch({ part, vehicle, productType: basket.partType || null });
-    await savePendingBasket(phone, {
-      ...basket,
-      queue: rest,
-      unmatched: [...basket.unmatched, { query: part, candidateId: candidate?.id ?? null, candidateName: candidate?.name ?? null }],
-    });
-    await advanceBasket(phone);
-    return;
-  }
-
-  await savePendingBasket(phone, { ...basket, queue: rest, currentQuery: part });
-
-  logger.info(`[PRODUCT SEARCH][BASKET] ${phone} found ${options.length} match(es) for "${part}": ${options.map(o => o.name).join(', ')}`);
-  await savePendingOptions(phone, options);
-
-  const body = vehicle
-    ? messages.agent.searchListBodyForVehicle(options.length, part, vehicle.make, vehicle.model, vehicle.year, customerName)
-    : messages.agent.searchListBody(options.length, part, customerName);
-  await sendReplyList(phone, body, messages.agent.searchListButton(), buildProductListRows(options));
-}
-
-/**
- * Handles the customer's reply to a basket item's search-results list —
- * resolves the picked product exactly like a plain single-product search,
- * but instead of creating an order immediately, offers matching services (if
- * any) or appends the product straight to the basket and moves on to the
- * next queued item.
- */
-export async function processBasketProductSelection(
-  phone: string,
-  customerText: string | null,
-  listReplyId: string | null,
-  pendingOptions: Product[],
-  basket: PendingBasket
-): Promise<boolean> {
-  const idx = resolveOptionIndex(customerText, listReplyId);
-  if (idx === null) return false;
-
-  const choice = pendingOptions[idx];
-  const messages = await resolveMessages(phone);
-  if (!choice) {
-    await sendReply(phone, messages.agent.optionNotFound());
-    return true;
-  }
-
-  await clearPendingOptions(phone);
-
-  const matchingServices = choice.id ? await getMatchingServicesForProduct(choice.id) : [];
-  const offeredServices = matchingServices.slice(0, 3);
-
-  if (offeredServices.length > 0) {
-    await sendReply(phone, messages.agent.productSelected(choice.name, formatPrice(choice.price)));
-    await savePendingServiceOffer(phone, { product: choice, services: offeredServices });
-    await sendReplyList(
-      phone,
-      messages.agent.serviceListBody(offeredServices.length),
-      messages.agent.serviceListButton(),
-      buildServiceListRows(offeredServices, messages.agent.serviceSkipOption())
-    );
-    return true;
-  }
-
-  await savePendingBasket(phone, { ...basket, items: [...basket.items, { product: choice, service: null, query: basket.currentQuery }] });
-  await advanceBasket(phone);
-  return true;
-}
-
-/**
- * Formats a basket's resolved items into the {description, price} lines and
- * running total `basketSummaryBody` expects — one line per product,
- * appending its attached service (if any) to the same line.
- */
-function summarizeBasket(basket: PendingBasket): { lines: { description: string; price: string }[]; total: number } {
-  const lines = basket.items.map((i) => ({
-    description: i.service ? `${i.product.name} + ${i.service.name}` : i.product.name,
-    price: formatPrice(Number(i.product.price) + Number(i.service?.price || 0)),
-  }));
-  const total = basket.items.reduce((sum, i) => sum + Number(i.product.price) + Number(i.service?.price || 0), 0);
-  return { lines, total };
-}
-
-/**
- * Sends the basket summary (products + total) as a plain informational
- * message — no confirm/cancel step; the order is created and NIF/address
- * capture starts right after this, in the same turn.
- */
-async function sendBasketSummary(phone: string, basket: PendingBasket, customerName: string): Promise<void> {
-  const messages = await resolveMessages(phone);
-  const { lines, total } = summarizeBasket(basket);
-  await sendReply(phone, messages.agent.basketSummaryBody(lines, customerName, formatPrice(total)));
-}
-
-/**
- * Moves the basket forward once a product (and its service decision) has
- * just been resolved: searches the next queued product name, or — once the
- * queue is empty — either creates the order and moves straight into
- * NIF/address capture (if at least one item matched — no confirm/cancel
- * step, per 2026-07-31 product decision), or, when every single item came
- * back unmatched, skips the (nonsensical, empty) cart summary entirely and
- * instead sends one consolidated notice — a waitlist offer covering every
- * unmatched item that has a real out-of-stock product behind it, or a plain
- * "couldn't find any of these" otherwise.
- */
-async function advanceBasket(phone: string): Promise<void> {
-  const basket = await getPendingBasket(phone);
-  if (!basket) return;
-
-  const customer = await getCustomerByPhone(phone);
-  const customerName = customer?.name?.split(' ')[0] || 'Cliente';
-
-  if (basket.queue.length > 0) {
-    await searchNextBasketItem(phone, customerName);
-    return;
-  }
-
-  const messages = await resolveMessages(phone);
-
-  if (basket.items.length === 0) {
-    await clearPendingBasket(phone);
-
-    const candidates = new Map<number, string>();
-    for (const u of basket.unmatched) {
-      if (u.candidateId !== null) candidates.set(u.candidateId, u.candidateName ?? u.query);
-    }
-
-    if (candidates.size > 0) {
-      await sendReplyButtons(phone, messages.agent.basketSearchAllUnavailableWaitlistOffer(), messages.agent.noStockFoundButtons);
-      await savePendingBasketWaitlistOffer(phone, {
-        candidates: Array.from(candidates, ([productId, productName]) => ({ productId, productName })),
-      });
-    } else {
-      await sendReplyButtons(phone, messages.agent.basketSearchAllUnavailableNoWaitlist(), messages.agent.supplierInquiryButtons);
-      await savePendingSupplierInquiryOffer(phone, { query: basket.unmatched.map((u) => u.query).join(', ') });
-    }
-    return;
-  }
-
-  if (basket.unmatched.length > 0) {
-    await sendReply(phone, messages.agent.basketSearchPartialNotice(basket.unmatched.map((u) => u.query)));
-  }
-
-  await sendBasketSummary(phone, basket, customerName);
-
-  await clearPendingBasket(phone);
-  const orderNumber = await generateOrderNumber();
-  const partType = basket.partType || null;
-  if (basket.items.length === 1) {
-    const only = basket.items[0];
-    await createOrder(orderNumber, phone, only.product, partType, only.query ?? null);
-    if (only.service) {
-      await addServiceToOrder(orderNumber, only.service.name, only.service.price);
-    }
-  } else {
-    await createMultiItemOrder(orderNumber, phone, basket.items, partType);
-  }
-  // Supplier stock check comes first — address/NIF are only asked once the
-  // part is confirmed available (confirmStockAndFinalizeOrder / finalizeMultiItemOrder).
-  await requestStockConfirmation(phone, orderNumber);
+  // No "which vehicle?" step any more: search for the first vehicle on file.
+  return vehicles[0];
 }
 
 /**
@@ -483,10 +99,34 @@ function buildProductListRows(options: Product[]): { id: string; title: string; 
 
     return {
       id: `option_${i + 1}`,
-      title: truncate(item.name, 24),
+      title: productRowTitle(item),
       description: truncate(parts.join(' • '), 72),
     };
   });
+}
+
+const LIST_ROW_TITLE_MAX = 24;
+
+/**
+ * A list-row title (WhatsApp max 24 chars) that says WHAT the product is and
+ * still tells rows apart: the full name when it fits, else the start of the
+ * name + the reference ("Air Filter … 28113-L1000", "Oil Filter Afterma…
+ * Z452"). Plain truncation made rows that all read "Oil Filter Aftermarket
+ * …"; the reference alone hid whether a row was an air or a cabin filter.
+ */
+function productRowTitle(item: Product): string {
+  const name = item.name.trim();
+  if ([...name].length <= LIST_ROW_TITLE_MAX) return name;
+
+  const ref = (item.reference ?? '').trim();
+  const head = ref ? name.replace(ref, '').replace(/\s+/g, ' ').trim() : name;
+  const room = LIST_ROW_TITLE_MAX - [...ref].length - 1; // space before the reference
+  if (ref && room >= 6) {
+    const chars = [...head];
+    const shortHead = chars.length <= room ? head : chars.slice(0, room - 1).join('').trimEnd() + '…';
+    return `${shortHead} ${ref}`;
+  }
+  return truncate(name, LIST_ROW_TITLE_MAX);
 }
 
 /**
@@ -504,54 +144,6 @@ function resolveOptionIndex(customerText: string | null, listReplyId: string | n
 }
 
 /**
- * Converts a list of matching services into WhatsApp List Message rows,
- * appending a final "skip" row so the customer can decline all of them.
- */
-function buildServiceListRows(
-  services: Service[],
-  skipLabel: string
-): { id: string; title: string; description: string }[] {
-  const rows = services.map((s, i) => ({
-    id: `service_option_${i + 1}`,
-    title: truncate(s.service_name, 24),
-    description: truncate(
-      `${formatPrice(s.service_base_price)}${s.provider_name ? ` • ${s.provider_name}` : ''}`,
-      72
-    ),
-  }));
-  rows.push({ id: `service_option_${services.length + 1}`, title: truncate(skipLabel, 24), description: '' });
-  return rows;
-}
-
-/**
- * Resolves the customer's reply to a service-offer list into a chosen
- * service index, an explicit 'skip', or null if the reply doesn't match anything offered.
- */
-function resolveServiceSelection(
-  customerText: string | null,
-  listReplyId: string | null,
-  serviceCount: number
-): number | 'skip' | null {
-  const r = customerText?.trim().toLowerCase() ?? '';
-  if (r.includes('não') || r.includes('nao') || r.includes('no thanks') || r === 'no' || r.includes('❌')) return 'skip';
-
-  const idMatch = listReplyId?.match(/^service_option_(\d+)$/);
-  if (idMatch) {
-    const idx = parseInt(idMatch[1], 10) - 1;
-    return idx === serviceCount ? 'skip' : idx;
-  }
-
-  const digitMatch = r.match(/^(\d+)$/);
-  if (digitMatch) {
-    const idx = parseInt(digitMatch[1], 10) - 1;
-    if (idx === serviceCount) return 'skip';
-    if (idx >= 0 && idx < serviceCount) return idx;
-  }
-
-  return null;
-}
-
-/**
  * Moves an order into awaiting_stock_confirmation, tells the customer
  * stock is being checked, and notifies admins to confirm or reject availability.
  */
@@ -561,9 +153,18 @@ export async function requestStockConfirmation(
 ): Promise<void> {
   const messages = await resolveMessages(phone);
   await updateOrderStatus(orderNumber, 'awaiting_stock_confirmation');
+  const order = await getOrderRaw(orderNumber);
+
+  // Several items: show the customer what was ordered before the wait.
+  if (order?.items && order.items.length > 1) {
+    const lines = order.items.map(
+      (i) => `• ${i.productName} (Ref ${i.reference}) — ${formatPrice(i.unitPrice * i.quantity)}`
+    );
+    const total = order.items.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0);
+    await sendWhatsAppMessage(phone, messages.agent.orderItemsSummary(lines, formatPrice(total)));
+  }
   await sendReply(phone, messages.agent.confirmingAvailability());
 
-  const order = await getOrderRaw(orderNumber);
   if (order?.items) {
     await notifyAdminsItemStockConfirmationNeeded(orderNumber, order.items);
   } else {
@@ -586,30 +187,33 @@ async function notifyAdminsStockConfirmationNeeded(orderNumber: string): Promise
   const customerName = customer?.name?.split(' ')[0] || 'Cliente';
   const total = Number(order.unit_price) + Number(order.service_price || 0);
 
-  const admins = await getAllAdmins();
-  logger.debug(`[ADMIN STOCK] Notifying ${admins.length} admin(s) about order ${orderNumber} (${order.product_name})`);
+  const body = t.admin.stockConfirmationNeeded(
+    orderNumber,
+    order.product_name,
+    order.reference,
+    order.supplier_name,
+    formatPrice(total),
+    customerName,
+    order.customer_phone
+  );
 
-  for (const admin of admins) {
-    try {
-      await sendWhatsAppButtons(
-        admin.phone,
-        t.admin.stockConfirmationNeeded(
-          orderNumber,
-          order.product_name,
-          order.reference,
-          order.supplier_name,
-          formatPrice(total),
-          customerName,
-          order.customer_phone
-        ),
-        [t.admin.confirmButtonLabel(), t.admin.unavailableButtonLabel()],
-        [`admin_confirm_${orderNumber}`, `admin_unavailable_${orderNumber}`]
-      );
-      logger.info(`[ADMIN STOCK] Sent stock-confirmation request for order ${orderNumber} to admin ${admin.phone}`);
-    } catch (error: any) {
-      logger.error(`[ADMIN STOCK] Error notifying admin ${admin.phone} about stock confirmation for order ${orderNumber}`, error);
-    }
-  }
+  await notifyAdminsWithTemplate(
+    {
+      templateName: 'admin_stock_confirmation',
+      bodyParams: [
+        orderNumber,
+        `${order.product_name} (${order.reference})`,
+        `${order.supplier_name} · ${formatPrice(total)} · ${customerName} (${order.customer_phone})`,
+      ],
+      buttonPayloads: [`admin_confirm_${orderNumber}`, `admin_unavailable_${orderNumber}`],
+      fallbackText: body,
+      fallbackButtons: {
+        titles: [t.admin.confirmButtonLabel(), t.admin.unavailableButtonLabel()],
+        ids: [`admin_confirm_${orderNumber}`, `admin_unavailable_${orderNumber}`],
+      },
+    },
+    `stock confirmation ${orderNumber}`
+  );
 }
 
 /**
@@ -621,27 +225,34 @@ async function notifyAdminsStockConfirmationNeeded(orderNumber: string): Promise
  * the exact same button/message shape for one item at a time.
  */
 async function notifyAdminsForItem(orderNumber: string, customerPhone: string, customerName: string, item: OrderItemEntry): Promise<void> {
-  const admins = await getAllAdmins();
-  for (const admin of admins) {
-    try {
-      await sendWhatsAppButtons(
-        admin.phone,
-        t.admin.stockConfirmationNeeded(
-          orderNumber,
-          item.productName,
-          item.reference,
-          item.supplierName,
-          formatPrice(item.unitPrice + (item.servicePrice || 0)),
-          customerName,
-          customerPhone
-        ),
-        [t.admin.confirmButtonLabel(), t.admin.unavailableButtonLabel()],
-        [`admin_item_confirm_${orderNumber}_${item.itemId}`, `admin_item_unavailable_${orderNumber}_${item.itemId}`]
-      );
-    } catch (error: any) {
-      logger.error(`[ADMIN STOCK][BASKET] Error notifying admin ${admin.phone} about item ${item.itemId} on order ${orderNumber}`, error);
-    }
-  }
+  const totalStr = formatPrice(item.unitPrice + (item.servicePrice || 0));
+  const body = t.admin.stockConfirmationNeeded(
+    orderNumber,
+    item.productName,
+    item.reference,
+    item.supplierName,
+    totalStr,
+    customerName,
+    customerPhone
+  );
+
+  await notifyAdminsWithTemplate(
+    {
+      templateName: 'admin_stock_confirmation',
+      bodyParams: [
+        orderNumber,
+        `${item.productName} (${item.reference})`,
+        `${item.supplierName} · ${totalStr} · ${customerName} (${customerPhone})`,
+      ],
+      buttonPayloads: [`admin_item_confirm_${orderNumber}_${item.itemId}`, `admin_item_unavailable_${orderNumber}_${item.itemId}`],
+      fallbackText: body,
+      fallbackButtons: {
+        titles: [t.admin.confirmButtonLabel(), t.admin.unavailableButtonLabel()],
+        ids: [`admin_item_confirm_${orderNumber}_${item.itemId}`, `admin_item_unavailable_${orderNumber}_${item.itemId}`],
+      },
+    },
+    `basket item ${item.itemId} on ${orderNumber}`
+  );
 }
 
 /**
@@ -902,8 +513,9 @@ export async function sendProformaAndAskPayment(phone: string, orderNumber: stri
   const lineItems = await buildProformaLineItems(orderNumber, locale);
   const total = await getOrderAmount(orderNumber);
 
-  // finalizeOrderProfile saves type/NIF/address to the customer before
-  // calling here, so the profile read back is this order's details.
+  // The sales agent saves type/NIF/address (save_customer_profile) before
+  // calling here — send_proforma_and_payment_options checks they're on file —
+  // so the profile read back is this order's details.
   const customer = await getCustomerByPhone(phone);
   // Raw send, not sendReply: the humanize rewrite must never reword or drop
   // a line of a summary the customer is meant to check.
@@ -1015,7 +627,7 @@ async function searchAlternativesForNextItem(orderNumber: string, phone: string)
     phone,
     // Name the part the way the customer asked for it, not the rejected
     // product's catalog name.
-    messages.agent.alternativesListBody(item.searchQuery || item.productName, options.length),
+    messages.agent.alternativesListBody(item.searchQuery ?? item.productName, options.length),
     messages.agent.searchListButton(),
     buildAlternativeListRows(options, messages.agent.alternativeSkipOption())
   );
@@ -1103,6 +715,9 @@ export async function processAlternativeSelection(
     const customer = await getCustomerByPhone(phone);
     const customerName = customer?.name?.split(' ')[0] || 'Cliente';
     await notifyAdminsForItem(offer.orderNumber, phone, customerName, item);
+    // Tell the customer why they're waiting (the single-item path does this
+    // through requestStockConfirmation).
+    await sendReply(phone, (await resolveMessages(phone)).agent.alternativeCheckingStock(item.productName));
   }
 
   await advanceAlternativeResolution(offer.orderNumber, phone);
@@ -1257,7 +872,7 @@ export async function processStockUnavailableChoice(
       phone,
       // Name the part the way the customer asked for it, not the rejected
       // product's catalog name.
-      messages.agent.searchListBody(options.length, searchQuery || offer.productName, customerName),
+      messages.agent.searchListBody(options.length, searchQuery ?? offer.productName, customerName),
       messages.agent.searchListButton(),
       buildProductListRows(options)
     );
@@ -1336,17 +951,22 @@ export async function sendStockConfirmationAdminReminders(): Promise<void> {
   }
   for (const order of overdue) {
     try {
-      const admins = await getAllAdmins();
-      for (const admin of admins) {
-        await sendWhatsAppButtons(
-          admin.phone,
-          t.admin.reminderBody(order.customer_first_name, order.product_name, order.number),
-          [t.admin.confirmButtonLabel(), t.admin.unavailableButtonLabel()],
-          [`admin_confirm_${order.number}`, `admin_unavailable_${order.number}`]
-        );
-      }
+      const body = t.admin.reminderBody(order.customer_first_name, order.product_name, order.number);
+      await notifyAdminsWithTemplate(
+        {
+          templateName: 'admin_stock_confirmation',
+          bodyParams: [order.number, order.product_name, `Reminder · ${order.customer_first_name}`],
+          buttonPayloads: [`admin_confirm_${order.number}`, `admin_unavailable_${order.number}`],
+          fallbackText: body,
+          fallbackButtons: {
+            titles: [t.admin.confirmButtonLabel(), t.admin.unavailableButtonLabel()],
+            ids: [`admin_confirm_${order.number}`, `admin_unavailable_${order.number}`],
+          },
+        },
+        `5-min reminder ${order.number}`
+      );
       await markAdminReminderSent(order.number);
-      logger.info(`[ADMIN STOCK] Sent 5-min reminder for order ${order.number} to ${admins.length} admin(s)`);
+      logger.info(`[ADMIN STOCK] Sent 5-min reminder for order ${order.number}`);
     } catch (error: any) {
       logger.error(`[ADMIN STOCK] Error sending stock-confirmation admin reminder for order ${order.number}`, error);
     }
@@ -1354,157 +974,19 @@ export async function sendStockConfirmationAdminReminders(): Promise<void> {
 }
 
 /**
- * Creates a new order for a chosen product directly (no search-results-list
- * confirm/cancel step — used only by the restock-reorder path, where the
- * customer already made their yes/no decision on the restock notification
- * itself) and either offers the customer matching add-on services first, or
- * goes straight to requesting stock confirmation.
+ * Creates a new order for a chosen product directly and asks the admin to
+ * confirm stock — used only by the restock re-order path, where the customer
+ * already said yes on the restock notification itself. (The add-on services
+ * list this used to send first had no handler left after the move to the
+ * agent, so the order stalled; the agent offers services via search_services.)
  */
 async function startOrderForProduct(phone: string, product: Product, partType: string | null = null): Promise<void> {
-  const messages = await resolveMessages(phone);
   const orderNumber = await generateOrderNumber();
   await createOrder(orderNumber, phone, product, partType);
-
-  const matchingServices = product.id ? await getMatchingServicesForProduct(product.id) : [];
-  const offeredServices = matchingServices.slice(0, 3);
-
-  if (offeredServices.length > 0) {
-    await sendReply(phone, messages.agent.productSelected(product.name, formatPrice(product.price)));
-    await savePendingServiceOffer(phone, { orderNumber, product, services: offeredServices });
-    await sendReplyList(
-      phone,
-      messages.agent.serviceListBody(offeredServices.length),
-      messages.agent.serviceListButton(),
-      buildServiceListRows(offeredServices, messages.agent.serviceSkipOption())
-    );
-    return;
-  }
-
   await requestStockConfirmation(phone, orderNumber);
 }
 
-/**
- * Handles the customer's reply to a service-offer list, adding the chosen
- * service to the order (or skipping) and then requesting stock confirmation.
- */
-export async function processServiceSelection(
-  phone: string,
-  customerText: string | null,
-  listReplyId: string | null,
-  offer: PendingServiceOffer
-): Promise<boolean> {
-  const messages = await resolveMessages(phone);
-  const selection = resolveServiceSelection(customerText, listReplyId, offer.services.length);
-  if (selection === null) return false;
-
-  await clearPendingServiceOffer(phone);
-
-  if (!offer.orderNumber) {
-    // Basket mode: no order exists yet — append the choice/skip to the
-    // in-progress basket and move on to the next queued product (or the
-    // final summary) instead of requesting stock confirmation directly.
-    const basket = await getPendingBasket(phone);
-    if (!basket) return true;
-
-    if (selection === 'skip') {
-      await sendReply(phone, messages.agent.serviceDeclined());
-      await savePendingBasket(phone, { ...basket, items: [...basket.items, { product: offer.product, service: null, query: basket.currentQuery }] });
-    } else {
-      const chosen = offer.services[selection];
-      const total = Number(offer.product.price) + Number(chosen.service_base_price);
-      await sendReply(phone, messages.agent.serviceAdded(chosen.service_name, formatPrice(total)));
-      await savePendingBasket(phone, {
-        ...basket,
-        items: [
-          ...basket.items,
-          { product: offer.product, service: { name: chosen.service_name, price: Number(chosen.service_base_price) }, query: basket.currentQuery },
-        ],
-      });
-    }
-    await advanceBasket(phone);
-    return true;
-  }
-
-  if (selection === 'skip') {
-    await sendReply(phone, messages.agent.serviceDeclined());
-    await requestStockConfirmation(phone, offer.orderNumber);
-    return true;
-  }
-
-  const chosen = offer.services[selection];
-  await addServiceToOrder(offer.orderNumber, chosen.service_name, chosen.service_base_price);
-  const total = Number(offer.product.price) + Number(chosen.service_base_price);
-  await sendReply(phone, messages.agent.serviceAdded(chosen.service_name, formatPrice(total)));
-  await requestStockConfirmation(phone, offer.orderNumber);
-  return true;
-}
-
 const WAITLIST_YES_EXTRA = /\b(add\s*me|notify\s*me|wait\s*list|waitlist|join\s*(the\s*)?waitlist|avisa[- ]?me|lista\s*de\s*espera)\b/i;
-
-const SUPPLIER_INQUIRY_YES_EXTRA = /\b(verificar|check|verifica)\b/i;
-
-/**
- * Handles the reply to the zero-results "should our team check with
- * suppliers?" offer: on yes, asks for a part photo or reference (the next
- * message is caught by submitSupplierInquiry); on no, acknowledges. Anything
- * else falls through (returns false) like the other yes/no offers — it's
- * more likely a new request than a misunderstood answer.
- */
-export async function processSupplierInquiryOffer(phone: string, reply: string, offer: SupplierInquiry): Promise<boolean> {
-  const messages = await resolveMessages(phone);
-
-  if (isAffirmativeReply(reply, SUPPLIER_INQUIRY_YES_EXTRA)) {
-    await clearPendingSupplierInquiryOffer(phone);
-    await saveAwaitingSupplierInquiryDetails(phone, offer);
-    const askDetails = messages.agent.supplierInquiryAskDetails();
-    await sendReply(phone, askDetails, { preserve: extractBoldTerms(askDetails) });
-    return true;
-  }
-  if (isNegativeReply(reply)) {
-    await clearPendingSupplierInquiryOffer(phone);
-    await sendReply(phone, messages.agent.waitlistDeclined());
-    return true;
-  }
-  return false;
-}
-
-/**
- * Forwards a supplier inquiry — the part photo (re-sent by its WhatsApp
- * media id) or typed reference/description, plus who's asking, their vehicle
- * and what they originally searched — to every admin over WhatsApp, logs it
- * to admin_alerts, and tells the customer the team will contact them. The
- * team follows up with the customer directly; there's no bot-side reply flow.
- */
-export async function submitSupplierInquiry(
-  phone: string,
-  customerName: string,
-  inquiry: SupplierInquiry,
-  details: { text: string | null; imageMediaId: string | null }
-): Promise<void> {
-  await clearAwaitingSupplierInquiryDetails(phone);
-
-  const vehicle = await resolveSearchVehicle(phone);
-  const vehicleSummary = vehicle ? `${vehicle.make} ${vehicle.model} ${vehicle.year}` : '—';
-  const detailsText = details.text?.trim() || (details.imageMediaId ? '📷 (photo attached)' : '—');
-  const body = t.admin.supplierInquiry(customerName, phone, vehicleSummary, inquiry.query, detailsText);
-
-  for (const admin of await getAllAdmins()) {
-    try {
-      if (details.imageMediaId) {
-        await sendWhatsAppImage(admin.phone, details.imageMediaId, body);
-      } else {
-        await sendWhatsAppMessage(admin.phone, body);
-      }
-    } catch (error: any) {
-      logger.error(`Error notifying admin ${admin.phone} about supplier inquiry from ${phone}: ${error.message}`);
-    }
-  }
-  await createAlert('supplier_inquiry', null, body);
-  logger.info(`[SUPPLIER INQUIRY] ${phone} asked the team to check "${inquiry.query}" (${details.imageMediaId ? 'photo' : 'text'})`);
-
-  const messages = await resolveMessages(phone);
-  await sendReply(phone, messages.agent.supplierInquiryReceived());
-}
 
 /**
  * Handles the customer's reply to a "join the waitlist?" offer for an
@@ -1523,45 +1005,10 @@ export async function processWaitlistOptIn(
     await addToProductWaitlist(offer.productId, phone);
     await clearPendingWaitlistOffer(phone);
     await sendReply(phone, messages.agent.waitlistConfirmed(offer.query ?? offer.productName));
-    if (await getPendingBasket(phone)) await advanceBasket(phone);
     return true;
   }
   if (isNo) {
     await clearPendingWaitlistOffer(phone);
-    await sendReply(phone, messages.agent.waitlistDeclined());
-    if (await getPendingBasket(phone)) await advanceBasket(phone);
-    return true;
-  }
-  return false;
-}
-
-/**
- * Handles the customer's reply to the consolidated basket waitlist offer —
- * sent once, after every item in a multi-part search came back unmatched
- * (see advanceBasket) — opting them into the waitlist for every candidate
- * product at once instead of one at a time. The basket itself is already
- * cleared by the time this offer was sent (there's nothing left to confirm
- * or advance), so this is a self-contained yes/no with no follow-up step.
- */
-export async function processBasketWaitlistOptIn(
-  phone: string,
-  reply: string,
-  offer: PendingBasketWaitlistOffer
-): Promise<boolean> {
-  const messages = await resolveMessages(phone);
-  const isYes = isAffirmativeReply(reply, WAITLIST_YES_EXTRA);
-  const isNo = isNegativeReply(reply);
-
-  if (isYes) {
-    for (const candidate of offer.candidates) {
-      await addToProductWaitlist(candidate.productId, phone);
-    }
-    await clearPendingBasketWaitlistOffer(phone);
-    await sendReply(phone, messages.agent.basketWaitlistConfirmed());
-    return true;
-  }
-  if (isNo) {
-    await clearPendingBasketWaitlistOffer(phone);
     await sendReply(phone, messages.agent.waitlistDeclined());
     return true;
   }

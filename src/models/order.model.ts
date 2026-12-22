@@ -302,17 +302,6 @@ export async function declineOrderItem(orderNumber: string, itemId: number): Pro
 }
 
 /**
- * Attaches an add-on service (name + price) to an existing `orders` row by
- * order number, used when the customer accepts an offered related service.
- */
-export async function addServiceToOrder(orderNumber: string, serviceName: string, servicePrice: number): Promise<void> {
-  await db.query(
-    `UPDATE orders SET service_name = $2, service_price = $3, updated_at = NOW() WHERE number = $1`,
-    [orderNumber, serviceName, servicePrice]
-  );
-}
-
-/**
  * Fetches the customer's most recent `orders` row whose status is one of the
  * given values, used to resolve the in-progress order for payment-flow steps.
  */
@@ -376,21 +365,6 @@ export async function hideApprovedOrder(orderNumber: string): Promise<HideOrderR
     [orderNumber]
   );
   return 'hidden';
-}
-
-/**
- * Records the WhatsApp media id/type for a customer's uploaded payment-proof
- * photo/PDF on the `orders` row, without storing the file itself.
- */
-export async function savePaymentProof(orderNumber: string, mediaId: string, mediaType: string | null = null): Promise<void> {
-  await db.query(
-    `UPDATE orders
-     SET payment_proof_media_id = $2,
-         payment_proof_media_type = $3,
-         updated_at = NOW()
-     WHERE number = $1`,
-    [orderNumber, mediaId, mediaType]
-  );
 }
 
 /**

@@ -13,7 +13,7 @@ import {
   setResetCode,
   clearResetCode,
 } from '../models/adminUser.model.js';
-import { sendWhatsAppMessage } from './whatsapp.service.js';
+import { sendWhatsAppTemplate } from './whatsapp.service.js';
 import { revokeToken, isTokenRevoked } from './session.service.js';
 import { t } from '../i18n/messages.js';
 
@@ -207,7 +207,12 @@ export async function forgotPassword(phone: string): Promise<void> {
   const sendTo = admin.phone.replace(/\D/g, '');
 
   try {
-    await sendWhatsAppMessage(sendTo, t.adminAuth.resetCode(code));
+    await sendWhatsAppTemplate(sendTo, {
+      templateName: 'admin_password_reset_otp',
+      bodyParams: [code],
+      buttonPayloads: [code],
+      fallbackText: t.adminAuth.resetCode(code),
+    });
   } catch (error: any) {
     logger.error(`Failed to send admin password-reset code to ${sendTo}`, error);
   }

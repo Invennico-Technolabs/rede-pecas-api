@@ -21,6 +21,7 @@ export const serviceUpdate: ValidationSchema = {
       available_at_home: Joi.boolean(),
       base_travel_fee: Joi.number().min(0).allow(null),
       logistics_fee_notes: Joi.string().allow('', null),
+      image_url: Joi.string().allow('', null),
       active: Joi.boolean(),
       providerName: Joi.string(),
       providerAddress: Joi.string().allow('', null),
@@ -46,6 +47,7 @@ const importServiceItemSchema = Joi.object({
   availableAtHome: Joi.boolean(),
   baseTravelFee: Joi.number().min(0),
   logisticsFeeNotes: Joi.string().allow(''),
+  imageUrl: Joi.string().allow(''),
 });
 
 export const importServicesBatch: ValidationSchema = {

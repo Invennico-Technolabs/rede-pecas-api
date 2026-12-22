@@ -1,6 +1,10 @@
+import fs from 'fs';
 import { config } from '../config/config.js';
 import { logger } from '../config/logger.js';
+import { getAllAdmins } from '../models/adminUser.model.js';
 import { appendChatMessage } from './session.service.js';
+import { getString, setString } from './cache.service.js';
+import { resolveCatalogImagePath } from './storage.service.js';
 
 const WHATSAPP_API_URL = `${config.whatsapp.graphApiUrl}/${config.whatsapp.phoneNumberId}/messages`;
 
@@ -216,12 +220,12 @@ export async function sendWhatsAppButtons(
   body: string,
   buttons: string[],
   ids?: string[],
-  media?: { type: 'image' | 'document'; id: string; filename?: string }
+  media?: { type: 'image' | 'document'; id?: string; link?: string; filename?: string }
 ): Promise<any> {
   const header = media
     ? media.type === 'document'
-      ? { type: 'document', document: { id: media.id, filename: media.filename ?? 'payment-proof.pdf' } }
-      : { type: 'image', image: { id: media.id } }
+      ? { type: 'document', document: { ...(media.id ? { id: media.id } : { link: media.link }), filename: media.filename ?? 'payment-proof.pdf' } }
+      : { type: 'image', image: media.id ? { id: media.id } : { link: media.link } }
     : undefined;
 
   const payload = {
@@ -319,5 +323,260 @@ export async function sendWhatsAppList(
   } catch (error: any) {
     logger.error(`Error sending list to ${phone}: ${error.message}`);
     throw error;
+  }
+}
+
+export interface WhatsAppCarouselCard {
+  imageUrl?: string;
+  mediaId?: string;
+  bodyText: string;
+  buttonId: string;
+  buttonTitle: string;
+}
+
+/**
+ * Uploads a local `/v1/media/catalog/<type>/<filename>` image to Meta's
+ * `/media` endpoint and caches the resulting `media_id` for 24 hours so
+ * product/service images work on WhatsApp even when `APP_URL` is localhost.
+ */
+export async function uploadCatalogImageToMeta(relativeUrl: string): Promise<string | null> {
+  const match = relativeUrl.match(/^\/v1\/media\/catalog\/(products|services)\/([^/?#]+)$/);
+  if (!match) return null;
+
+  const cacheKey = `meta_catalog_media:${relativeUrl}`;
+  const cached = await getString(cacheKey);
+  if (cached) return cached;
+
+  const filePath = resolveCatalogImagePath(match[1], match[2]);
+  if (!filePath) return null;
+
+  const ext = match[2].split('.').pop()?.toLowerCase();
+  const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+  const buffer = fs.readFileSync(filePath);
+
+  const form = new FormData();
+  form.append('messaging_product', 'whatsapp');
+  form.append('file', new Blob([buffer], { type: mime }), match[2]);
+
+  try {
+    const res = await fetch(`${config.whatsapp.graphApiUrl}/${config.whatsapp.phoneNumberId}/media`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${config.whatsapp.token}` },
+      body: form,
+    });
+    if (!res.ok) {
+      logger.warn('[MEDIA UPLOAD] Meta /media upload failed', await res.text());
+      return null;
+    }
+    const json = (await res.json()) as { id?: string };
+    if (json.id) {
+      await setString(cacheKey, json.id, 86400);
+      return json.id;
+    }
+    return null;
+  } catch (err: any) {
+    logger.warn(`[MEDIA UPLOAD] Error uploading catalog image to Meta: ${err.message}`);
+    return null;
+  }
+}
+
+/**
+ * Sends a Meta WhatsApp interactive Media Card Carousel (`type: "carousel"`),
+ * displaying 2–10 product/service cards with image headers and quick-reply
+ * buttons. Throws on API failure so callers can fall back to `sendWhatsAppList`.
+ */
+export async function sendWhatsAppCarousel(
+  phone: string,
+  body: string,
+  cards: WhatsAppCarouselCard[]
+): Promise<any> {
+  const payload = {
+    messaging_product: 'whatsapp',
+    to: phone,
+    type: 'interactive',
+    interactive: {
+      type: 'carousel',
+      body: { text: clampBody(body, 'Carousel') },
+      action: {
+        cards: cards.slice(0, 10).map((card, index) => ({
+          card_index: index,
+          type: 'cta_url',
+          // Interactive media-card carousel uses quick_reply buttons via action;
+          // if Meta rejects cta_url/quick_reply for this WABA, caller falls back to list.
+          header: {
+            type: 'image',
+            image: card.mediaId ? { id: card.mediaId } : { link: card.imageUrl },
+          },
+          body: { text: clampBody(card.bodyText, `Carousel card ${index + 1}`) },
+          action: {
+            buttons: [
+              {
+                type: 'quick_reply',
+                quick_reply: {
+                  id: card.buttonId,
+                  title: clampLabel(card.buttonTitle, BUTTON_TITLE_LIMIT, 'Carousel button'),
+                },
+              },
+            ],
+          },
+        })),
+      },
+    },
+  };
+
+  logger.debug(`[TEST-CAPTURE] carousel -> ${phone}: ${body} | cards=${cards.length}`);
+
+  const response = await fetch(WHATSAPP_API_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${config.whatsapp.token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+
+  if (!response.ok) {
+    const error = await response.json();
+    logger.warn('WhatsApp API carousel error (caller should fall back to list)', error);
+    throw new Error(`WhatsApp API carousel error: ${response.status}`);
+  }
+
+  // Recorded only once Meta accepted it: on failure the caller sends a list instead.
+  await appendChatMessage(phone, 'out', `${body} [carousel: ${cards.length} cards]`);
+  return response.json();
+}
+
+export interface WhatsAppTemplateOptions {
+  templateName: string;
+  languageCode?: string;
+  bodyParams?: string[];
+  headerMedia?: { type: 'image' | 'document'; id?: string; link?: string };
+  buttonPayloads?: string[];
+  fallbackText?: string;
+  fallbackButtons?: { titles: string[]; ids: string[] };
+}
+
+/**
+ * Sends a Meta WhatsApp template message (Utility / Authentication) so
+ * proactive admin alerts work outside the 24-hour customer-service window.
+ * If Meta rejects the template (e.g., template not yet approved) and a
+ * fallbackText is provided, falls back to free-form message/buttons so dev
+ * and staging remain operational.
+ */
+export async function sendWhatsAppTemplate(
+  phone: string,
+  opts: WhatsAppTemplateOptions
+): Promise<any> {
+  const components: any[] = [];
+
+  if (opts.headerMedia) {
+    components.push({
+      type: 'header',
+      parameters: [
+        {
+          type: opts.headerMedia.type,
+          [opts.headerMedia.type]: opts.headerMedia.id
+            ? { id: opts.headerMedia.id }
+            : { link: opts.headerMedia.link },
+        },
+      ],
+    });
+  }
+
+  if (opts.bodyParams?.length) {
+    components.push({
+      type: 'body',
+      parameters: opts.bodyParams.map((text) => ({ type: 'text', text })),
+    });
+  }
+
+  if (opts.buttonPayloads?.length) {
+    opts.buttonPayloads.forEach((payload, index) => {
+      components.push({
+        type: 'button',
+        sub_type: 'quick_reply',
+        index: String(index),
+        parameters: [{ type: 'payload', payload }],
+      });
+    });
+  }
+
+  const body = {
+    messaging_product: 'whatsapp',
+    to: phone,
+    type: 'template',
+    template: {
+      name: opts.templateName,
+      language: { code: opts.languageCode || 'en' },
+      ...(components.length ? { components } : {}),
+    },
+  };
+
+  logger.debug(`[TEST-CAPTURE] template(${opts.templateName}) -> ${phone}`);
+
+  try {
+    const response = await fetch(WHATSAPP_API_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${config.whatsapp.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+
+    if (!response.ok) {
+      const error = await response.json();
+      logger.warn(`[TEMPLATE] Meta rejected template "${opts.templateName}" for ${phone}`, error);
+      if (opts.fallbackButtons && opts.fallbackText) {
+        return sendWhatsAppButtons(
+          phone,
+          opts.fallbackText,
+          opts.fallbackButtons.titles,
+          opts.fallbackButtons.ids,
+          opts.headerMedia?.id ? { type: opts.headerMedia.type, id: opts.headerMedia.id } : undefined
+        );
+      }
+      if (opts.fallbackText) {
+        return sendWhatsAppMessage(phone, opts.fallbackText);
+      }
+      throw new Error(`WhatsApp API template error: ${response.status}`);
+    }
+
+    await appendChatMessage(phone, 'out', opts.fallbackText || `[template:${opts.templateName}]`);
+    return response.json();
+  } catch (error: any) {
+    logger.warn(`[TEMPLATE] Error sending "${opts.templateName}" to ${phone}: ${error.message}`);
+    if (opts.fallbackButtons && opts.fallbackText) {
+      return sendWhatsAppButtons(
+        phone,
+        opts.fallbackText,
+        opts.fallbackButtons.titles,
+        opts.fallbackButtons.ids,
+        opts.headerMedia?.id ? { type: opts.headerMedia.type, id: opts.headerMedia.id } : undefined
+      );
+    }
+    if (opts.fallbackText) {
+      return sendWhatsAppMessage(phone, opts.fallbackText);
+    }
+    throw error;
+  }
+}
+
+/**
+ * Broadcasts a Meta template alert to every admin in `admin_users`
+ * (using `sendWhatsAppTemplate` with automatic free-form fallback when
+ * templates are not yet approved on the WABA).
+ */
+export async function notifyAdminsWithTemplate(
+  opts: WhatsAppTemplateOptions,
+  context = 'Admin alert'
+): Promise<void> {
+  const admins = await getAllAdmins();
+  for (const admin of admins) {
+    try {
+      await sendWhatsAppTemplate(admin.phone, opts);
+    } catch (error: any) {
+      logger.error(`[ADMIN NOTIFY] ${context} failed for ${admin.phone}: ${error.message}`);
+    }
   }
 }

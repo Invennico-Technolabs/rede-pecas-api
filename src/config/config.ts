@@ -41,17 +41,30 @@ export const config = {
     url: process.env.REDIS_URL || 'redis://localhost:6379'
   },
   anthropic: {
-    apiKey: process.env.ANTHROPIC_API_KEY
-  },
-  claudeMessage: {
-    enabled: process.env.CLAUDE_MESSAGE_ENABLED === 'true'
+    apiKey: process.env.ANTHROPIC_API_KEY,
+    // Optional Admin API key (sk-ant-admin…) — only used to read real billed
+    // cost from Anthropic's Cost API for the AI Usage page. Unset = estimate only.
+    adminApiKey: process.env.ANTHROPIC_ADMIN_API_KEY || null,
+    // FIRST-BOOT DEFAULTS ONLY. The live values (AI on/off, model, budget,
+    // alert thresholds) live in the ai_settings table and are edited from the
+    // admin panel — read them via aiSettings.service.ts's getAiSettings(),
+    // never from here. These only seed that row the first time it's read.
+    defaults: {
+      enabled: process.env.AI_ENABLED !== 'false',
+      model: process.env.AI_MODEL || 'claude-haiku-5-5',
+      monthlyBudgetUsd: parseFloat(process.env.AI_MONTHLY_BUDGET_USD || '30'),
+      alertThresholds: (process.env.AI_ALERT_THRESHOLDS || '80,90,100')
+        .split(',')
+        .map((s) => parseInt(s.trim(), 10))
+        .filter((n) => Number.isFinite(n) && n > 0 && n <= 100),
+    },
   },
   whatsapp: {
     token: process.env.WHATSAPP_TOKEN,
     phoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID,
     verifyToken: process.env.WHATSAPP_VERIFY_TOKEN,
     appSecret: process.env.WHATSAPP_APP_SECRET,
-    graphApiUrl: process.env.WHATSAPP_GRAPH_API_URL || 'https://graph.facebook.com/v19.0'
+    graphApiUrl: process.env.WHATSAPP_GRAPH_API_URL || 'https://graph.facebook.com/v19.0',
   },
   jwt: {
     secret: process.env.JWT_SECRET,

@@ -6,6 +6,8 @@ import productRoute from './product.route.js';
 import serviceRoute from './service.route.js';
 import alertRoute from './alert.route.js';
 import customerRoute from './customer.route.js';
+import mediaRoute from './media.route.js';
+import aiRoute from './ai.route.js';
 
 const router = express.Router();
 
@@ -17,6 +19,8 @@ const defaultRoutes = [
   { path: '/admin', route: serviceRoute },
   { path: '/admin', route: alertRoute },
   { path: '/admin', route: customerRoute },
+  { path: '/admin', route: aiRoute },
+  { path: '/media', route: mediaRoute },
 ];
 
 defaultRoutes.forEach((route) => {

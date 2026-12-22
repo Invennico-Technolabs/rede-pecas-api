@@ -211,18 +211,3 @@ export async function deleteKey(key: string): Promise<void> {
   memory.delete(key);
   await withRedis('deleting', key, (c) => c.del(key), () => undefined);
 }
-
-/**
- * Deletes every key starting with `prefix` from both stores. Uses SCAN
- * (not KEYS) so it doesn't block Redis on a large keyspace.
- */
-export async function deleteByPrefix(prefix: string): Promise<void> {
-  for (const key of memory.keys()) {
-    if (key.startsWith(prefix)) memory.delete(key);
-  }
-  await withRedis('deleting keys matching', `${prefix}*`, async (c) => {
-    for await (const key of c.scanIterator({ MATCH: `${prefix}*`, COUNT: 100 })) {
-      await c.del(key);
-    }
-  }, () => undefined);
-}
