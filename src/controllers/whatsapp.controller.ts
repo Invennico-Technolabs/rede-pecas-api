@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { logger } from '../config/logger.js';
 import * as customerService from '../services/customer.service.js';
+import { getCustomerByPhone } from '../models/customer.model.js';
 import * as vehicleService from '../services/vehicle.service.js';
 import * as productService from '../services/product.service.js';
 import * as orderProfileService from '../services/orderProfile.service.js';
@@ -13,6 +14,9 @@ import { getAdminByPhone } from '../models/adminUser.model.js';
 import { config } from '../config/config.js';
 import { runSerialized } from '../utils/keyedQueue.js';
 import { handleInboundWithSalesAgent } from '../services/salesAgent.service.js';
+import { getAiSettings } from '../services/aiSettings.service.js';
+import { isAiBudgetAvailable } from '../services/aiUsage.service.js';
+import { t } from '../i18n/messages.js';
 import { getProductById } from '../models/product.model.js';
 
 /**
@@ -40,6 +44,12 @@ export async function receiveWebhookMessage(req: Request, res: Response): Promis
   try {
     const entry = req.body?.entry?.[0];
     const change = entry?.changes?.[0];
+    // Meta accepts a send with 200 and reports a failed delivery later as a status update.
+    for (const status of change?.value?.statuses ?? []) {
+      if (status?.status === 'failed') {
+        logger.warn(`[DELIVERY FAILED] to ${status.recipient_id} message ${status.id}`, status.errors);
+      }
+    }
     const msg = change?.value?.messages?.[0];
     if (!msg) return;
 
@@ -115,12 +125,9 @@ async function processMessageFlow(
     return;
   }
 
-  if (customerText) {
-    await sessionService.saveLastMessage(phone, customerText);
-  }
-
-  // Always create customer without sending a static welcome — the AI Orchestrator
-  // greets warmly and naturally in the customer's locked locale.
+  // A brand-new phone number gets the fixed welcome below (brand intro, name
+  // question and the 🌐 language button) instead of an AI-written greeting.
+  const isNewCustomer = !(await getCustomerByPhone(phone));
   const customer = await customerService.getOrCreateCustomer(phone, { welcome: false });
   if (!customer) return;
 
@@ -133,6 +140,14 @@ async function processMessageFlow(
         : null);
   if (chatLogText) {
     await sessionService.appendChatMessage(phone, 'in', chatLogText);
+  }
+
+  // First contact: the welcome answers this message and Claude isn't called.
+  // The message is already in the history, so a request in it ("Olá, preciso
+  // de pastilhas para…") is picked up by the agent once they give their name.
+  if (isNewCustomer) {
+    await customerService.sendWelcome(phone);
+    return;
   }
 
   const messages = await customerService.resolveMessages(phone);
@@ -155,8 +170,6 @@ async function processMessageFlow(
     return;
   }
 
-  await sessionService.markSessionActive(phone);
-
   // 3. Direct deterministic transport actions
   if (buttonReplyId === customerService.SWITCH_LANGUAGE_ID || listReplyId === customerService.SWITCH_LANGUAGE_ID) {
     await customerService.switchLanguage(phone, customer);
@@ -169,14 +182,14 @@ async function processMessageFlow(
   }
 
   if (location) {
-    const stage = await sessionService.getOrderProfileStage(phone);
-    if (stage && (await orderProfileService.processOrderProfileLocation(phone, location, stage))) {
-      return;
-    }
-    await handleInboundWithSalesAgent(
+    // The agent turns the pin into a readable address; the coordinates are
+    // kept aside and stored with it by save_customer_profile (admin map link).
+    await sessionService.saveSharedLocation(phone, { latitude: location.latitude, longitude: location.longitude });
+    const handled = await handleInboundWithSalesAgent(
       phone,
       `[Shared location: ${location.latitude}, ${location.longitude}${location.name ? ` (${location.name})` : ''}${location.address ? ` - ${location.address}` : ''}]`
     );
+    if (!handled) await handleAgentUnavailable(phone, customer.name);
     return;
   }
 
@@ -215,7 +228,37 @@ async function processMessageFlow(
 
   // 5. Single-path AI + Tool-Calling Orchestrator
   const handled = await handleInboundWithSalesAgent(phone, agentInput);
-  if (!handled) {
-    await sendReply(phone, messages.common.notUnderstood());
-  }
+  if (!handled) await handleAgentUnavailable(phone, customer.name);
+}
+
+/**
+ * The agent couldn't answer (AI switched off, monthly budget used up, or an
+ * API error). Once per hour per customer: tell them the team will reply, and
+ * push every admin to take over by hand. Messages in between stay unanswered
+ * on purpose — the customer has already been told a person is coming.
+ */
+async function handleAgentUnavailable(phone: string, customerName: string | null): Promise<void> {
+  if (!(await sessionService.claimAgentUnavailableNotice(phone))) return;
+
+  const messages = await customerService.resolveMessages(phone);
+  await sendReply(phone, messages.common.agentUnavailable());
+
+  const { enabled } = await getAiSettings();
+  const reason = !enabled
+    ? 'AI is switched off in the admin panel'
+    : !(await isAiBudgetAvailable())
+      ? 'the monthly AI budget is used up'
+      : 'an AI error';
+  const name = customerName || 'Cliente';
+  // Admin pushes are English, like every other t.admin.* message.
+  const alertText = t.admin.agentUnavailable(name, phone, reason);
+  await notifyAdminsWithTemplate(
+    {
+      templateName: 'admin_general_alert',
+      bodyParams: ['AI Assistant Unavailable', `${name} (${phone})`, alertText],
+      fallbackText: alertText,
+    },
+    `agent unavailable for ${phone}`
+  );
+  logger.warn(`[AGENT UNAVAILABLE] ${phone}: ${reason} — customer notified, admins alerted`);
 }

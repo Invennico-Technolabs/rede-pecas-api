@@ -1,9 +1,19 @@
 # Xico Peças — Pure Claude AI Sales Agent + Structured WhatsApp UI Plan
 
-> **Status:** Approved (updated with Utility Templates, Media Carousel + List Fallback, and Log-Review Fixes)  
-> **Date:** 2026-12-18  
+> **Status:** **Current design.** Implemented and confirmed as the only path on 2026-12-22 (agent-only; the step-by-step pipeline and the "Guided AI" alternative were dropped and their code deleted).  
+> **Date:** 2026-12-18, updated 2026-12-22  
 > **Branch:** `feat/phase1-acceptance-changes`  
 > **Goal:** Satisfy the client's Phase 1 Acceptance requirement for a **true Claude AI-driven sales assistant** (§4.1–§4.3) while keeping the **clean WhatsApp interactive formatting** (buttons, lists, location requests, Proforma PDFs) and **strict business rules** of `whatsapp.controller.ts`.
+
+---
+
+## 0. Changes Since the 2026-12-18 Plan (as built)
+
+* **No deterministic fallback any more.** `processMessageFlow`'s step pipeline was deleted (2026-12-22). When the agent can't answer (AI switched off, monthly budget used up, or an API error), `handleAgentUnavailable` in `whatsapp.controller.ts` sends the customer one "our team will reply shortly" notice and pushes every admin the reason — at most once per hour per customer.
+* **AI controls live in the admin panel**, not env vars: on/off, model (`claude-haiku-5-5` | `claude-sonnet-5-5`), monthly budget and alert thresholds are the single-row `ai_settings` table (`aiSettings.service.ts`), edited under AI Usage → Settings. `AI_*` env vars only seed that row on first boot.
+* **Post-order choices go through the agent.** When the system has sent buttons/lists for an existing order (alternative pick, alternatives-or-waitlist, waitlist opt-in, restock re-order), the snapshot carries `pending_choice` and Claude gets the `answer_pending_choice` tool, which hands the answer to the existing `product.service` handler.
+* **The agent owns the order details form.** `startOrderProfileCapture` only moves the order to `awaiting_customer_details` and sends the first question; the agent collects type/NIF/address with `save_customer_profile`. A shared location pin is kept 30 min and saved as `address_lat`/`address_lng` with the address. `send_proforma_and_payment_options` refuses until type, address and (company) NIF are on file.
+* **Removed:** the `agent:replay` script and `WHATSAPP_DRY_RUN` mode; the humanize rewrite (now a pass-through) and its persona prompt.
 
 ---
 
@@ -17,7 +27,7 @@
 
 ---
 
-## 2. Request Lifecycle (Pre-AI Guards → Claude AI → Fallback)
+## 2. Request Lifecycle (Pre-AI Guards → Claude AI → Team Notice)
 
 ```text
 Inbound Meta Webhook (POST /v1/webhook/whatsapp)
@@ -28,19 +38,19 @@ Inbound Meta Webhook (POST /v1/webhook/whatsapp)
   ├─ 5. Deterministic button/media fast-paths:
   │     ├─ `order_status_<number>` → orderStatusService.processOrderStatusButton
   │     ├─ `lang_switch` (🌐) → customerService.switchLanguage (toggles pt ⇄ en in DB)
+  │     ├─ shared location pin → kept 30 min (saveSharedLocation), then passed to the agent as text
   │     └─ `image` / `document` media → Claude Vision (payment proof if awaiting proof, else vehicle doc)
   └─ 6. Claude AI Sales Agent (`handleInboundWithSalesAgent`)
-        └─ Automatic fallback to deterministic `processMessageFlow` ONLY if:
-           - `AI_SALES_AGENT_ENABLED=false`, OR
-           - USD 30/month AI budget cap is reached (`isAiBudgetAvailable() === false`), OR
-           - Anthropic API error occurs.
+        └─ If it can't answer — AI switched off in ai_settings, monthly budget reached
+           (`isAiBudgetAvailable() === false`), or an Anthropic API error — handleAgentUnavailable
+           sends the customer one "team will reply" notice and alerts admins (once per hour per customer).
 ```
 
 ---
 
 ## 3. Structured WhatsApp UI Tools (Replacing Plain-Text Walls)
 
-Instead of Claude only returning raw text (which turned product lists into Markdown tables), Claude will reply by calling one of **4 WhatsApp UI tools** (wired to `whatsapp.service.ts` with Meta's character-limit clamping and `saveActivePromptId`):
+Instead of Claude only returning raw text (which turned product lists into Markdown tables), Claude will reply by calling one of **4 WhatsApp UI tools** (wired to `whatsapp.service.ts` with Meta's character-limit clamping):
 
 | Tool | Parameters | WhatsApp Output | When Claude Uses It |
 |---|---|---|---|
@@ -92,28 +102,30 @@ On every customer turn, we pass two system blocks to Claude:
 
 ---
 
-## 5. Deterministic Data & Action Tools (12 Tools)
+## 5. Deterministic Data & Action Tools (16 Tools, plus the 5 UI tools above)
 
-All existing validations (`isPlausibleName`, `isPlausibleNif`, `validateFreeText`, `isPlausibleYear`, `isPlausibleEngineNumber`, `isValidVinChecksum`) remain enforced inside the tools:
-1. `save_customer_profile` (name, customer_type, nif, address)
+All existing validations (`isPlausibleName`, `isPlausibleNif`, `validateFreeText`, `isPlausibleYear`, `isPlausibleEngineNumber`, `isValidVinChecksum`) remain enforced inside the tools. Each turn Claude only receives the tools allowed for the conversation state (`STATE_ALLOWED_TOOLS` in `salesAgent.service.ts`, states derived from the customer, vehicles, orders and basket: ONBOARDING, SEARCHING, SELECTING, AWAITING_STOCK, UNAVAILABLE, AWAITING_PAYMENT, VERIFYING, CONFIRMED, WAITLISTED):
+1. `save_customer_profile` (name, customer_type, nif, address — stores a recently shared pin's coordinates with the address)
 2. `identify_vehicle_by_vin` (NHTSA decode + save)
 3. `save_vehicle_manual` (make, model, year, engine_number + inconsistency/plausibility validation)
 4. `search_catalog` (in-stock + out-of-stock search with vehicle-fit check)
 5. `search_services` (add-on services by `service_category`)
-6. `create_order` (single or multi-item basket + admin WhatsApp stock-confirmation alert)
-7. `submit_supplier_inquiry` (admin WhatsApp push + `admin_alerts`)
-8. `join_waitlist` (records `waitlist_requests`)
-9. `send_proforma_and_payment_options` (generates & sends Proforma PDF)
-10. `select_payment_method` (records method + sends payment instructions)
-11. `get_order_status` (real-time order status lookup)
+6. `start_basket` / 7. `basket_select_item` / 8. `basket_skip_item` / 9. `cancel_basket` (one-part-at-a-time multi-product basket, kept in `ai_basket:<phone>` and the conversation's `state_data`)
+10. `create_order` (single or multi-item basket + admin WhatsApp stock-confirmation alert)
+11. `submit_supplier_inquiry` (admin WhatsApp push + `admin_alerts`)
+12. `join_waitlist` (records `waitlist_requests`)
+13. `send_proforma_and_payment_options` (generates & sends Proforma PDF; refuses until the customer's details are complete)
+14. `select_payment_method` (records method + sends payment instructions)
+15. `get_order_status` (real-time order status lookup)
+16. `answer_pending_choice` (only offered while `pending_choice` is set: passes the customer's answer to a system-sent post-order list/buttons to the existing handler)
 
 *(Note: `set_language` tool is intentionally omitted so Claude cannot change language mid-conversation; only the 🌐 `lang_switch` button toggles `customers.locale`.)*
 
 ---
 
 ## 6. Cost Control (USD 30/Month) & Persistence
-* **Model:** `claude-haiku-4-5-20251001` (`AI_SALES_MODEL`) with prompt caching on the system prompt and tool schemas + 16-message DB context window (`messages` table).
-* **Budget enforcement:** `isAiBudgetAvailable()` checked before every turn; `recordAiUsage()` logs tokens & USD cost to `ai_usage_logs`, sends admin alerts at 80%/90%/100%, and falls back cleanly to the deterministic pipeline if USD 30 is reached.
+* **Model:** read per call from `ai_settings` (`claude-haiku-5-5` by default, `claude-sonnet-5-5` selectable), thinking off, prompt caching on the system prompt and tool schemas + a 45-message DB context window (`getRecentMessagesByPhone`).
+* **Budget enforcement:** `isAiBudgetAvailable()` checked before every turn and every round; `recordAiUsage()` logs tokens & USD cost to `ai_usage_logs` and sends admin alerts at the configured thresholds (80%/90%/100% by default). When the budget is reached the customer gets the "team will reply" notice and admins are alerted (see §0) — there is no deterministic fallback.
 * **Conversation storage:** All inbound/outbound messages (including button/list titles) continue to be persisted user-wise in `conversations` and `messages` for Phase 2 admin history viewing.
 
 ---
@@ -125,7 +137,7 @@ All existing validations (`isPlausibleName`, `isPlausibleNif`, `validateFreeText
 4. **Inconsistent Vehicle Detection:** Customer has a Toyota Hilux 2015 and mentions *"Corolla 2022"* (or an invalid year like `1890`) → Claude detects inconsistency and asks to confirm.
 5. **Out-of-Stock / Not Found:** Triggers waitlist opt-in or `submit_supplier_inquiry` (verifying admin WhatsApp alert).
 6. **Language Lock:** Customer says `"Hi"` or `"ok"` → bot stays in Angolan Portuguese; only 🌐 `lang_switch` switches to English.
-7. **USD 30 Budget Cap Fallback:** Temporarily set `AI_MONTHLY_BUDGET_USD=0.0001` → verify admin alert fires and bot falls back cleanly to deterministic flow without crashing.
+7. **AI Unavailable:** Switch AI off (or set a tiny budget) in admin panel → AI Usage → Settings → the customer gets one "team will reply" notice, admins get an alert naming the reason, and further messages within the hour get no reply.
 
 ---
 
@@ -155,6 +167,8 @@ All proactive admin WhatsApp notifications currently use free-form messages, whi
 ---
 
 ## 10. Log-Review Fixes Included in Implementation
+
+*(Historical, 2026-12-18. Items 2 and 4 referred to the old step pipeline, which no longer exists; `humanize` in item 5 is now a pass-through.)*
 
 1. **Name extraction:** `save_customer_profile` extracts only the customer's actual name (e.g. `"My Name Is Vivek Makwana"` → `"Vivek Makwana"`, never `"My"`).
 2. **No double `welcomeBack` before AI:** Under `AI_SALES_AGENT_ENABLED=true`, `freshSession` does not send a separate `welcomeBack` before `salesAgent` runs.

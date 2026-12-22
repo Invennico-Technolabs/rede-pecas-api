@@ -30,12 +30,6 @@ if (!process.env.WHATSAPP_APP_SECRET && process.env.NODE_ENV === 'production') {
   throw new Error('Config validation error: environment variable WHATSAPP_APP_SECRET is missing.');
 }
 
-// Dry-run silently stops every real customer/admin message — never allowed
-// on a production server.
-if (process.env.WHATSAPP_DRY_RUN === 'true' && process.env.NODE_ENV === 'production') {
-  throw new Error('Config validation error: WHATSAPP_DRY_RUN must not be enabled in production.');
-}
-
 export const config = {
   env: process.env.NODE_ENV || 'development',
   port: parseInt(process.env.PORT || '4000', 10),
@@ -65,18 +59,12 @@ export const config = {
         .filter((n) => Number.isFinite(n) && n > 0 && n <= 100),
     },
   },
-  claudeMessage: {
-    enabled: process.env.CLAUDE_MESSAGE_ENABLED === 'true'
-  },
   whatsapp: {
     token: process.env.WHATSAPP_TOKEN,
     phoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID,
     verifyToken: process.env.WHATSAPP_VERIFY_TOKEN,
     appSecret: process.env.WHATSAPP_APP_SECRET,
     graphApiUrl: process.env.WHATSAPP_GRAPH_API_URL || 'https://graph.facebook.com/v19.0',
-    // Local testing only (scripts/agent-replay.js): outgoing messages are
-    // written to storage/dry-run/outbox.jsonl instead of being sent to Meta.
-    dryRun: process.env.WHATSAPP_DRY_RUN === 'true',
   },
   jwt: {
     secret: process.env.JWT_SECRET,

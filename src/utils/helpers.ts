@@ -28,13 +28,6 @@ export function capitalize(text: string): string {
 }
 
 /**
- * Returns a promise that resolves after the given number of milliseconds.
- */
-export function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/**
  * Formats a date or date string as a "dd/mm/yyyy hh:mm" string in the
  * Africa/Luanda timezone, returning null for a missing or invalid input.
  */

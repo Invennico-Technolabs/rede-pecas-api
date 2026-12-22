@@ -5,26 +5,10 @@ import {
   updateCustomer,
   Customer
 } from '../models/customer.model.js';
-import { sendReply, sendReplyButtons, sendReplyList } from './reply.service.js';
-import { extractBoldTerms } from './humanize.service.js';
+import { sendReplyList } from './reply.service.js';
 import { sendWhatsAppMessage, sendWhatsAppButtons } from './whatsapp.service.js';
-import {
-  saveLocale,
-  saveActivePromptId,
-  markSessionActive,
-  markPartPromptSent,
-  markVehicleIdChoiceShown,
-  clearChosenVehicle,
-  clearPendingVehicleChoice,
-  clearDeferredPartRequest,
-  getLocale,
-  saveCustomerName,
-  incrementValidationAttempts,
-  clearValidationAttempts
-} from './session.service.js';
-import { capitalize } from '../utils/helpers.js';
+import { saveLocale, getLocale } from './session.service.js';
 import { getMessages, DEFAULT_LOCALE } from '../i18n/messages.js';
-import { isPlausibleName, flagForReview, MAX_VALIDATION_ATTEMPTS } from './validation.service.js';
 
 export type { Customer };
 
@@ -61,15 +45,14 @@ export const SWITCH_LANGUAGE_ID = 'lang_switch';
  * with a button to switch the conversation language. Sent raw, not
  * humanized, like before — it's the fixed brand introduction.
  */
-async function sendWelcome(phone: string): Promise<void> {
+export async function sendWelcome(phone: string): Promise<void> {
   const messages = await resolveMessages(phone);
-  const res = await sendWhatsAppButtons(
+  await sendWhatsAppButtons(
     phone,
     messages.onboarding.welcome(),
     [messages.onboarding.switchLanguageOption()],
     [SWITCH_LANGUAGE_ID]
   );
-  await saveActivePromptId(phone, res?.messages?.[0]?.id);
 }
 
 /**
@@ -94,68 +77,14 @@ export async function getOrCreateCustomer(
   opts: { welcome?: boolean } = {}
 ): Promise<Customer | null> {
   const customer = await getAndUpdateCustomer(phone);
-  if (customer) {
-    if (customer.name) await saveCustomerName(phone, customer.name.split(' ')[0]);
-    return customer;
-  }
+  if (customer) return customer;
 
   await createCustomerPreRegistration(phone, 'awaiting_name');
-  await markSessionActive(phone);
   if (opts.welcome === false) {
     return getAndUpdateCustomer(phone);
   }
   await sendWelcome(phone);
   return null;
-}
-
-/**
- * Advances the profile-registration state machine (name → complete) based on
- * the customer's current status and their latest reply. NIF/address/
- * customer_type are no longer collected here — they're captured per order,
- * once the customer has confirmed what they're buying (see
- * orderProfile.service.ts), not at first contact.
- */
-export async function processCustomerRegistration(phone: string, customer: Customer, reply: string, _buttonReplyId?: string | null): Promise<boolean> {
-  const messages = await resolveMessages(phone);
-  const r = reply.trim();
-  const status = customer.registration_status;
-
-  if (status === 'awaiting_name') {
-    const name = capitalize(r);
-
-    if (!isPlausibleName(name)) {
-      const attempts = await incrementValidationAttempts(phone, 'name');
-      if (attempts < MAX_VALIDATION_ATTEMPTS) {
-        await sendReply(phone, messages.validation.invalidName());
-        return true;
-      }
-      await flagForReview('customer', phone, 'name', `Failed format check after ${MAX_VALIDATION_ATTEMPTS} attempts: "${name}"`);
-    } else {
-      await clearValidationAttempts(phone, 'name');
-    }
-
-    await updateCustomer(phone, { name, registration_status: 'complete' });
-
-    await sendReplyButtons(phone, messages.onboarding.askVehicleIdBody(name), messages.onboarding.askVehicleIdButtons);
-    await markVehicleIdChoiceShown(phone);
-    return true;
-  }
-
-  return false;
-}
-
-/**
- * Re-sends the appropriate registration prompt for a returning customer
- * whose profile is still incomplete — only 'awaiting_name' remains today.
- */
-export async function sendResumeRegistrationPrompt(phone: string, customer: Customer): Promise<void> {
-  const messages = await resolveMessages(phone);
-  await sendReply(phone, messages.onboarding.resumeRegistration());
-
-  if (customer.registration_status === 'awaiting_name') {
-    const askName = messages.onboarding.askNameOnly();
-    await sendReply(phone, askName, { preserve: extractBoldTerms(askName) });
-  }
 }
 
 /**
@@ -169,11 +98,6 @@ export async function sendResumeRegistrationPrompt(phone: string, customer: Cust
  * the menu is treated as a part search.
  */
 export async function sendMainMenu(phone: string, firstName: string): Promise<void> {
-  await clearChosenVehicle(phone);
-  await clearPendingVehicleChoice(phone);
-  await clearDeferredPartRequest(phone);
-  await markPartPromptSent(phone);
-
   const messages = await resolveMessages(phone);
   const rows = messages.onboarding.mainMenuRows;
   await sendReplyList(
@@ -206,28 +130,4 @@ export async function switchLanguage(phone: string, customer: Customer): Promise
     return;
   }
   await sendMainMenu(phone, customer.name?.split(' ')[0] || 'Cliente');
-}
-
-/**
- * Stamps a customer's registered_at timestamp and sends the combined
- * welcome/onboarding-complete message the first time they get a confirmed vehicle on file.
- */
-export async function completeOnboardingIfNeeded(
-  phone: string,
-  customer: Customer,
-  vehicleSummary: string
-): Promise<boolean> {
-  if (customer.registered_at) return false;
-
-  const messages = await resolveMessages(phone);
-  await updateCustomer(phone, { registered_at: new Date() });
-
-  const name = customer.name?.split(' ')[0] || 'Cliente';
-  await sendReplyButtons(
-    phone,
-    messages.onboarding.onboardingComplete(name, vehicleSummary),
-    [messages.vehicleConfirm.addVehicleButton()]
-  );
-  await markPartPromptSent(phone);
-  return true;
 }

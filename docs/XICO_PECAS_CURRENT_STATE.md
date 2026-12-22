@@ -1,5 +1,7 @@
 # Xico Peças — How It Works Today (Current-State Audit)
 
+> **⚠️ Historical (superseded 2026-12-22).** This audit describes the pre-agent step pipeline as of 2026-10-29. The bot is now agent-only — see `docs/AI_SALES_AGENT_PLAN.md` and CLAUDE.md for how it works today.
+
 > **Purpose:** an accurate, code-referenced description of what Xico Peças actually does today, written in response to the client's feedback that it "behaves like a basic chatbot operating through a fixed, predefined script only". This is a **factual audit, not a fix plan** — the implementation plan is a separate deliverable.
 >
 > **As of:** 2026-10-29, `rede-pecas-api` @ `9fccadc` (main). Paths are relative to `rede-pecas-api/` unless prefixed.

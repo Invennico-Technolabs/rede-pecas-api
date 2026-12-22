@@ -66,17 +66,13 @@ export async function getMostRecentVehicle(phone: string): Promise<VehicleSessio
 }
 
 /**
- * Looks up one confirmed `vehicles` row by id, scoped to the given phone so a
- * customer can only resolve their own vehicles.
+ * Deletes one vehicle row, scoped to the phone so a stray id can never remove
+ * another customer's vehicle — used when the customer rejects a vehicle read
+ * from a document photo.
  */
-export async function getVehicleById(phone: string, id: number): Promise<VehicleSession | null> {
-  const { rows } = await db.query(
-    `SELECT * FROM vehicles
-     WHERE id = $1 AND phone = $2
-       AND (status IS NULL OR status = 'complete')`,
-    [id, phone]
-  );
-  return rows.length ? rows[0] : null;
+export async function deleteVehicle(phone: string, id: number): Promise<boolean> {
+  const { rowCount } = await db.query('DELETE FROM vehicles WHERE id = $1 AND phone = $2', [id, phone]);
+  return (rowCount ?? 0) > 0;
 }
 
 /**
@@ -132,14 +128,6 @@ export async function saveVehicleSession(
 }
 
 /**
- * Deletes a single `vehicles` row by id, used when a customer rejects a
- * just-confirmed vehicle.
- */
-export async function clearVehicleSession(id: number): Promise<void> {
-  await db.query("DELETE FROM vehicles WHERE id = $1", [id]);
-}
-
-/**
  * Caches a decoded VIN's make/model/year/etc into `nhtsa_vehicles`, keyed by
  * uppercased VIN, so future lookups of the same VIN can skip the NHTSA API call.
  */
@@ -180,38 +168,6 @@ export async function getNhtsaVehicle(vin: string): Promise<any | null> {
   const { rows } = await db.query(
     "SELECT * FROM nhtsa_vehicles WHERE vin = $1",
     [vin.toUpperCase()]
-  );
-  return rows.length ? rows[0] : null;
-}
-
-/**
- * Inserts a new in-progress `vehicles` row (source 'manual') to kick off the
- * manual make/model/year/engine-number collection wizard, recording the failed VIN attempt if there was one.
- * Returns the new row's id.
- */
-export async function startManualCollection(phone: string, status: string, attemptedVin: string | null = null): Promise<number> {
-  const { rows } = await db.query(
-    `INSERT INTO vehicles (phone, status, attempted_vin, source, created_at, updated_at)
-     VALUES ($1, $2, $3, 'manual', NOW(), NOW())
-     RETURNING id`,
-    [phone, status, attemptedVin]
-  );
-  return rows[0].id;
-}
-
-/**
- * Finds the customer's in-progress manual vehicle-collection row (status set
- * and not 'complete') started within the last 30 minutes, or null if there's no active wizard session.
- */
-export async function getActiveManualCollection(phone: string): Promise<ManualCollection | null> {
-  const { rows } = await db.query(
-    `SELECT * FROM vehicles
-     WHERE phone = $1
-       AND status IS NOT NULL AND status != 'complete'
-       AND created_at > NOW() - INTERVAL '30 minutes'
-     ORDER BY created_at DESC
-     LIMIT 1`,
-    [phone]
   );
   return rows.length ? rows[0] : null;
 }

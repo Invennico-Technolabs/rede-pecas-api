@@ -1,17 +1,5 @@
 import { db } from '../config/db.js';
 
-export interface ServiceProvider {
-  id?: number;
-  name: string;
-  address?: string | null;
-  province?: string | null;
-  phone?: string | null;
-  specialties?: string | null;
-  rating?: number;
-  response_time?: string | null;
-  active?: boolean;
-}
-
 export interface Service {
   id?: number;
   provider_id: number;

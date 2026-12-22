@@ -17,9 +17,6 @@ const server = app.listen(config.port, () => {
   if (!config.whatsapp.appSecret) {
     logger.warn('WHATSAPP_APP_SECRET is not set — WhatsApp webhook signatures will NOT be verified.');
   }
-  if (config.whatsapp.dryRun) {
-    logger.warn('WHATSAPP_DRY_RUN is on — nothing is sent to WhatsApp; outgoing messages go to storage/dry-run/outbox.jsonl.');
-  }
 });
 
 const courtesySweepInterval = setInterval(() => {

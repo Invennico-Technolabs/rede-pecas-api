@@ -1,6 +1,5 @@
 import { db } from '../config/db.js';
 import { logger } from '../config/logger.js';
-import { getMatchingServicesByCategory, Service } from './service.model.js';
 
 // `Product.id` is `product_suppliers.id` (a specific supplier's offer of a
 // part) throughout this app — orders, the waitlist, and search results all
@@ -360,22 +359,6 @@ export async function getProductById(id: number): Promise<Product | null> {
 export async function getProductByIdAnyStatus(id: number): Promise<Product | null> {
   const { rows } = await db.query(`${ADMIN_PRODUCT_SELECT} WHERE ps.id = $1`, [id]);
   return rows.length ? rows[0] : null;
-}
-
-/**
- * Looks up an offer's `service_category` (via its product) and returns the
- * matching active services for it, used to offer a related service
- * alongside a product search result.
- */
-export async function getMatchingServicesForProduct(offerId: number): Promise<Service[]> {
-  const { rows } = await db.query(
-    `SELECT p.service_category
-     FROM product_suppliers ps JOIN products p ON p.id = ps.product_id
-     WHERE ps.id = $1`,
-    [offerId]
-  );
-  if (!rows.length || !rows[0].service_category) return [];
-  return getMatchingServicesByCategory(rows[0].service_category);
 }
 
 const OFFER_FIELDS = new Set(['price', 'quantity', 'delivery_time', 'active', 'supplier_id']);

@@ -8,11 +8,11 @@ import { extractPaymentProofData } from './ai.service.js';
 import { getOrderByNumber, getLatestOrderByStatus, updateOrderStatus, getOrderAmount } from '../models/order.model.js';
 import { getSupplierPhoneById } from '../models/supplier.model.js';
 import { getCustomerByPhone } from '../models/customer.model.js';
-import { getAllAdmins, getAdminByPhone } from '../models/adminUser.model.js';
+import { getAdminByPhone } from '../models/adminUser.model.js';
 import { createAlert } from '../models/alert.model.js';
 import { formatPrice, formatAddressWithMap } from '../utils/helpers.js';
 import { t, getMessages } from '../i18n/messages.js';
-import { resolveMessages, resolveLocale, sendMainMenu } from './customer.service.js';
+import { resolveMessages, resolveLocale } from './customer.service.js';
 import { resetSearchSession } from './session.service.js';
 
 /**
@@ -78,17 +78,6 @@ export async function askPaymentMethod(phone: string, orderNumber: string, amoun
 }
 
 /**
- * Fetches the customer's most recent order still waiting on a payment
- * method or bank-subtype choice, if any.
- */
-export async function getPendingPaymentOrder(phone: string) {
-  return getLatestOrderByStatus(phone, [
-    'awaiting_payment_method',
-    'awaiting_bank_subtype',
-  ]);
-}
-
-/**
  * Fetches the customer's most recent order whose payment method is chosen
  * but not yet approved — waiting on the proof upload or on staff verification.
  */
@@ -100,101 +89,23 @@ export async function getPostPaymentOrder(phone: string) {
   ]);
 }
 
-/**
- * Answers a non-part free-text message sent while an order's payment is
- * still pending ("já paguei", "quando chega?") with that order's status —
- * a proof reminder, or "we're verifying" plus the main menu — instead of
- * letting it fall through to the part-search prompts.
- */
-export async function sendPostPaymentStatus(phone: string, order: { number: string; status: string }, firstName: string): Promise<void> {
-  const messages = await resolveMessages(phone);
-
-  if (order.status === 'awaiting_payment_proof') {
-    await sendReply(phone, messages.payment.awaitingProofReminder(order.number));
-    return;
-  }
-
-  await sendReply(phone, messages.payment.verifyingPayment(order.number));
-  await sendMainMenu(phone, firstName);
-}
+/** One entry of getPaymentMethods: id, name, instructions and requiresProof. */
+export type PaymentMethod = ReturnType<typeof getPaymentMethods>[keyof ReturnType<typeof getPaymentMethods>];
 
 /**
- * Interprets the customer's reply to the payment-method prompt, routing
- * bank methods into the bank-subtype sub-choice and confirming Multicaixa
- * Express/Mobile POS directly, or re-asking if the reply is unrecognized.
+ * Maps the sales agent's method name (its tool enum) to the customer's
+ * locale-aware payment method, or null for an unknown name.
  */
-export async function processMethodChoice(phone: string, customerReply: string): Promise<boolean> {
-  const locale = await resolveLocale(phone);
-  const messages = getMessages(locale);
-  const paymentMethods = getPaymentMethods(locale);
-  const { rows } = await db.query(
-    `SELECT number FROM orders
-     WHERE customer_phone = $1
-       AND status = 'awaiting_payment_method'
-     ORDER BY created_at DESC LIMIT 1`,
-    [phone]
-  );
-  if (!rows.length) return false;
-
-  const { number } = rows[0];
-  const amount = await getOrderAmount(number);
-  const reply = customerReply.toLowerCase();
-
-  if (reply.includes('transfer') || reply.includes('deposit') || reply.includes('depósito') || reply.includes('banco') || reply.includes('bank') || reply === '1') {
-    await sendReplyButtons(phone, messages.payment.askBankSubtypeBody(), messages.payment.askBankSubtypeButtons);
-    await db.query(
-      `UPDATE orders SET status = 'awaiting_bank_subtype' WHERE number = $1`,
-      [number]
-    );
-    return true;
-  } else if (reply.includes('multicaixa') || reply.includes('express') || reply === '2') {
-    await confirmMethodAndSendInstructions(phone, number, amount, paymentMethods.MULTICAIXA_EXPRESS);
-    return true;
-  } else if (reply.includes('tpa') || reply.includes('terminal') || reply.includes('mobile') || reply.includes('pos') || reply === '3') {
-    await confirmMethodAndSendInstructions(phone, number, amount, paymentMethods.MOBILE_POS);
-    return true;
-  } else {
-    await askPaymentMethod(phone, number, amount);
-    return true;
-  }
-}
-
-/**
- * Interprets the customer's reply to the bank-subtype prompt (transfer vs
- * deposit) and confirms the chosen method, re-showing the subtype buttons if
- * the reply doesn't match either option.
- */
-export async function processMethodSubtype(phone: string, reply: string): Promise<boolean> {
-  const locale = await resolveLocale(phone);
-  const messages = getMessages(locale);
-  const paymentMethods = getPaymentMethods(locale);
-  const { rows } = await db.query(
-    `SELECT number FROM orders
-     WHERE customer_phone = $1
-       AND status = 'awaiting_bank_subtype'
-     ORDER BY created_at DESC LIMIT 1`,
-    [phone]
-  );
-  if (!rows.length) return false;
-
-  const { number } = rows[0];
-  const amount = await getOrderAmount(number);
-  const r = reply.toLowerCase();
-
-  const isDeposit = r.includes('deposit') || r.includes('depósito') || r.includes('deposito') || r === '2';
-  const isTransfer = r.includes('transfer') || r.includes('transferência') || r.includes('transferencia') || r === '1';
-
-  if (isDeposit) {
-    await confirmMethodAndSendInstructions(phone, number, amount, paymentMethods.BANK_DEPOSIT);
-    return true;
-  }
-  if (isTransfer) {
-    await confirmMethodAndSendInstructions(phone, number, amount, paymentMethods.BANK_TRANSFER);
-    return true;
-  }
-
-  await sendReplyButtons(phone, messages.payment.askBankSubtypeBody(), messages.payment.askBankSubtypeButtons);
-  return true;
+export async function resolvePaymentMethod(phone: string, name: string): Promise<PaymentMethod | null> {
+  const methods = getPaymentMethods(await resolveLocale(phone));
+  const byName: Record<string, PaymentMethod> = {
+    bank_transfer: methods.BANK_TRANSFER,
+    bank_deposit: methods.BANK_DEPOSIT,
+    multicaixa: methods.MULTICAIXA_EXPRESS,
+    multicaixa_express: methods.MULTICAIXA_EXPRESS,
+    mobile_pos: methods.MOBILE_POS,
+  };
+  return byName[name] ?? null;
 }
 
 /**
@@ -206,7 +117,7 @@ export async function confirmMethodAndSendInstructions(
   phone: string,
   orderNumber: string,
   amount: number,
-  method: any
+  method: PaymentMethod
 ): Promise<void> {
   await db.query(
     `UPDATE orders
@@ -446,22 +357,6 @@ export async function approveOrder(orderNumber: string, employeeId: number): Pro
 }
 
 /**
- * Records an in-person payment method on an order and immediately runs it
- * through the same approval flow as a verified proof.
- */
-export async function confirmInPersonPayment(orderNumber: string, employeeId: number, method: string): Promise<void> {
-  await db.query(
-    `UPDATE orders
-     SET status = 'payment_proof_received',
-         payment_method = $2
-     WHERE number = $1`,
-    [orderNumber, method]
-  );
-
-  await approveOrder(orderNumber, employeeId);
-}
-
-/**
  * Creates an in-panel alert and pushes a plain WhatsApp message to every
  * admin when a customer chooses an in-person payment method requiring staff confirmation.
  */
@@ -469,7 +364,7 @@ async function notifyAgentInPersonPayment(
   orderNumber: string,
   customerPhone: string,
   amount: number,
-  method: any
+  method: PaymentMethod
 ): Promise<void> {
   await createAlert(
     'in_person_payment',

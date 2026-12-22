@@ -1,5 +1,7 @@
 # Manual test guide — WhatsApp flow
 
+> **⚠️ Outdated (2026-12-22).** These cases test the old step-by-step flow, which was removed when the bot became agent-only. For the agent, use the acceptance scenarios in `docs/AI_SALES_AGENT_PLAN.md` §7. The admin-side checks (stock confirmation, payment approve/reject, alerts) are still valid.
+
 Covers every case built/changed this round: registration, vehicle ID (VIN/photo/manual,
 dedup, retry buttons), product search, service upsell, the stock-confirmation gate,
 waitlist/restock, payment, and the admin/alert actions those last two require.

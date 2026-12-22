@@ -3,9 +3,10 @@ import { config } from '../config/config.js';
 import { logger } from '../config/logger.js';
 import { db } from '../config/db.js';
 import { getCustomerByPhone, updateCustomer } from '../models/customer.model.js';
-import { getCustomerVehicles, saveVehicleSession } from '../models/vehicle.model.js';
+import { deleteVehicle, getCustomerVehicles, saveVehicleSession } from '../models/vehicle.model.js';
 import {
   findZeroQuantityProductMatch,
+  addToProductWaitlist,
   getProductById,
   searchProductsInInventory,
   type Product,
@@ -74,6 +75,7 @@ ZERO-HALLUCINATION & GROUNDING RULE:
 - ALWAYS call the backend data tools to read real data, decode VINs, validate NIFs/fields, create orders, or check order statuses.
 - NEVER tell the customer "I'm creating your order" or "checking stock" unless you have actually called create_order in this turn!
 - NEVER say an order is approved or payment is confirmed unless active_orders in LIVE_STATE_SNAPSHOT literally shows status 'approved'. If a customer says "Payment done" / "I paid" while status is awaiting_payment_proof or awaiting_agent_confirmation, ask for the payment proof photo/PDF or confirm that the team is verifying it.
+- NEVER apologise for, "correct" or re-explain your earlier messages unless the customer says something was wrong. The history mixes your replies with system messages sent at different moments (e.g. Mobile POS instructions followed seconds later by "payment confirmed" because the team approved quickly) — that is normal, not a mistake. Answer only the customer's latest message using LIVE_STATE_SNAPSHOT.
 - If a part is not in stock or not found, say so clearly. If outOfStockMatch exists, offer the restock waitlist (join_waitlist). If nothing matches at all, offer to have our team check with suppliers (submit_supplier_inquiry) — never leave the customer at a dead end.
 
 LANGUAGE RULE:
@@ -84,6 +86,13 @@ LANGUAGE RULE:
 CATALOG SEARCH LANGUAGE:
 - The product catalog is in ENGLISH. Whatever language the customer writes in, ALWAYS pass search_catalog the English catalog name of the part, with spelling mistakes fixed (e.g. "pastilhas de travão"/"pastilhas d travao" → "brake pads", "filtro de óleo" → "oil filter", "amortecedor" → "shock absorber", "correia de distribuição" → "timing belt", "disco de travão" → "brake disc", "vela" → "spark plug").
 - NEVER tell the customer a part is unavailable after a single empty search: retry once with an alternative English name (e.g. "brake pad", "front brake pads") first.
+- NEVER say a part is out of stock / not available unless you called search_catalog for that part AND that part type in THIS turn and it returned nothing. A new part type always needs a new search.
+
+NO INTERNALS RULE:
+- NEVER tell the customer about tool errors, "the system", the basket, skipped/closed selections, or that something "wasn't saved". If a tool returns an error, fix the call and try again. If it still fails, say briefly that our team will follow up — nothing more.
+- NEVER copy internal tags into a message: [SELECTED_OFFER_ID: …], [tap_id: …], [SYSTEM NOTE …], [list: …] are for you only.
+- In the conversation history, your earlier messages end with "[list: …]" or "[A / B / C]" only to show that a list or buttons were sent with a tool. To send a list or buttons now you MUST call reply_list / reply_buttons — never type those markers.
+- Inside a basket, search and show ONE part at a time: only remaining_parts[0], never several parts in one list.
 
 BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
 1. Greeting / Main Menu:
@@ -110,26 +119,39 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
      5) Keep going until basket_select_item / basket_skip_item returns readyToOrder: true (remaining_parts is empty).
      6) THEN call create_order ONCE passing all selected offer_id(s) together so ONE combined stock confirmation goes to the admin.
      7) If the customer cancels or changes their whole request mid-basket, call cancel_basket before doing anything else.
-   - When the customer taps a product button/list row, you may receive "[SELECTED_OFFER_ID: <id>] <name>". If pending_basket is active, IMMEDIATELY call basket_select_item with that exact offer_id and WITHOUT a part (it applies to the current part, remaining_parts[0]).
+   - When the customer taps a product button/list row you receive "[SELECTED_OFFER_ID: <id>] <name>". If a basket is active, the system has ALREADY recorded that pick and adds a [SYSTEM NOTE] with the result: do NOT call basket_select_item for it — follow the note (continue with nextPart, or call create_order when readyToOrder is true). Without a basket, it is a single-product pick: call create_order.
+   - If the customer names a part to drop ("skip the air filter", "only these 2"), call basket_skip_item for each part to drop, then create_order once readyToOrder is true.
+   - Inside a basket, join_waitlist and submit_supplier_inquiry remove that part from the basket by themselves (their result shows the updated basket).
    - Presenting search results:
+     * Every product button/row id MUST be "select_offer_<offer_id>" (e.g. select_offer_577) — any other id breaks the selection.
      * ALWAYS use the actual *product name* (name) as the row/button title — NEVER "Select", "Order", or the supplier name.
+     * Images are attached by the system from our catalogue: pass the image_url exactly as search_catalog returned it, NEVER a placeholder or invented URL.
      * If 2+ results have a non-empty image_url, use reply_carousel (which automatically falls back to reply_list using the card's title field = product name).
      * If 1 result has a non-empty image_url for the current requested product, use reply_buttons with header_image_url and button title = short product name or "Order".
      * Otherwise, use reply_list (up to 3 results for the current requested product, showing product name as title, and SKU + price AOA + delivery time in description).
 5. Out of Stock / Not Found (BEFORE an order exists):
    - If search_catalog finds nothing in the chosen part_type, offer via reply_buttons: "Switch part type" (then re-ask part type via reply_list) and either "Join waitlist" (only if outOfStockMatch exists — call join_waitlist on confirmation) or "Check with suppliers" (when nothing matched at all — call submit_supplier_inquiry on confirmation).
-   - AFTER an order exists, an item the team marks unavailable is handled automatically by the system (it sends the customer its own alternatives list / waitlist buttons). NEVER search alternatives or create a new order for it yourself — see pending_choice below.
+   - AFTER an order exists, an item the team marks unavailable is handled by the system (it sends the customer its own alternatives list / waitlist buttons). NEVER search alternatives or create a new order for it yourself — pass the customer's answer on with answer_pending_choice (rule 11).
 6. Order Creation:
    - Single product: once customer selects the item, IMMEDIATELY call create_order passing its exact offer_id (NOT list index 1/2/3!) from search_catalog.
    - Multi-product: keep track of the selected offer_id(s) as the customer picks one by one; once all requested products are resolved, call create_order ONCE with ALL selected offer_id(s) together.
    - NEVER ask for Individual/Company, NIF, Address, or Payment Method BEFORE create_order + admin stock confirmation! Those are collected automatically after the admin confirms stock.
    - When create_order returns messageAlreadySentToCustomer: true, do NOT send a duplicate "order created / checking stock" message.
-7. Customer Details & Proforma: ONLY when LIVE_STATE_SNAPSHOT shows an order with status 'awaiting_customer_details', collect customer_type ('individual' or 'company'), NIF, and delivery address (use reply_location_request when asking for address), save via save_customer_profile, then call send_proforma_and_payment_options using that exact order number.
+7. Customer Details & Proforma: ONLY when LIVE_STATE_SNAPSHOT shows an order with status 'awaiting_customer_details'. The system has already sent the first question when stock was confirmed; you own every step after it:
+   - [tap_id: order_profile_use_saved] → the saved type/NIF/address are kept: call send_proforma_and_payment_options straight away.
+   - [tap_id: order_profile_edit] → ask Individual or Company via reply_buttons, then collect the details again.
+   - [tap_id: customer_type_individual] / [tap_id: customer_type_company] → save_customer_profile with that customer_type.
+   - Company: NIF is required, then the delivery address. Individual: the delivery address, then ask whether they want a NIF on the invoice (optional — "no" is fine).
+   - Ask for the address with reply_location_request. A "[Shared location: lat, lng (name) - address]" message is their address: if it has a place name or address, save that text as the address; if it is only coordinates, ask for a nearby landmark (ponto de referência) and save "Ref. <landmark>". Never save raw coordinates as the address — the system stores them automatically.
+   - Save each answer with save_customer_profile; once type, address and (company) NIF are saved, call send_proforma_and_payment_options with that exact order number.
 8. Payment: ONLY when LIVE_STATE_SNAPSHOT shows an order with status 'awaiting_payment_method', present payment methods via reply_buttons (Bank, Multicaixa Express, Mobile POS / TPA). On choice, call select_payment_method.
 9. Order Statuses & Approved Orders:
    - IMPORTANT: Order status 'approved' means PAYMENT IS ALREADY CONFIRMED and the invoice is issued — NEVER ask for payment or say the team will arrange payment collection for an 'approved' order. Only mention delivery/pickup if applicable.
 10. Off-Script Questions Mid-Flow: Answer delivery, pricing, OEM vs. Aftermarket, compatibility, or order-status questions truthfully using tools, then smoothly return to the active step's buttons/list.
-11. pending_choice: when LIVE_STATE_SNAPSHOT.pending_choice is not null, the system has already sent the customer a list/buttons for an existing order (an alternative pick, alternatives-or-waitlist, waitlist opt-in, or restock re-order). Answer their question briefly with reply_text, then ask them to pick from the options already sent. NEVER call search_catalog, start_basket or create_order for that item.`;
+11. pending_choice: when LIVE_STATE_SNAPSHOT.pending_choice is not null, the system has already sent the customer a list/buttons (a vehicle read from their document photo, an alternative pick, alternatives-or-waitlist, waitlist opt-in, or restock re-order).
+   - If the message answers it — a tap on those buttons/list ([tap_id: …]) or words meaning the same ("the second one", "sim", "lista de espera", "não obrigado") — IMMEDIATELY call answer_pending_choice. For alternative_pick, option_number is the row number (tap_id option_N → N; a skip row, if pending_choice lists one, is the last row). The system then sends the next message itself: do NOT send another reply — EXCEPT vehicle_confirm, where the tool result says what to do next and you write the reply.
+   - If they ask a question instead, answer briefly with reply_text, then ask them to pick from the options already sent.
+   - NEVER call search_catalog, start_basket or create_order for that item.`;
 
 const TOOLS: Anthropic.Tool[] = [
   // --- WhatsApp UI Reply Tools ---
@@ -424,9 +446,25 @@ const TOOLS: Anthropic.Tool[] = [
       },
     },
   },
+  {
+    name: 'answer_pending_choice',
+    description:
+      'Records the customer\'s answer to the buttons/list the system already sent for LIVE_STATE_SNAPSHOT.pending_choice ' +
+      '(the system knows which offer it is). alternative_pick: choice "option" with option_number = the row number ' +
+      '(from tap_id option_N, or the number they typed; if the list has a skip row it is the LAST row), or choice "no" to skip (only when there is a skip row). ' +
+      'alternatives_or_waitlist: "yes" = show alternatives, "no" = join the waitlist. ' +
+      'waitlist_opt_in / restock_reorder: "yes" or "no". The system sends the follow-up message itself. ' +
+      'vehicle_confirm (vehicle read from a document photo): "yes" keeps it, "no" removes it — for this one YOU write the next reply.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        choice: { type: 'string', enum: ['yes', 'no', 'option'] },
+        option_number: { type: 'integer', minimum: 1 },
+      },
+      required: ['choice'],
+    },
+  },
 ];
-
-
 
 function normalizeWhatsAppText(text: string): string {
   return text.replace(/\*\*(.+?)\*\*/g, '*$1*');
@@ -448,25 +486,115 @@ async function resolveMediaTarget(
   return null;
 }
 
+type Offer<T extends (phone: string) => Promise<unknown>> = NonNullable<Awaited<ReturnType<T>>>;
+
 /**
- * Describes the deterministic prompt (if any) the customer still has to
- * answer for an existing order — the controller's handlePostOrderRails owns
- * these, so Claude must not start a parallel search/order for that item.
+ * A prompt the system sent for an existing order (or a restock) that the
+ * customer still has to answer. Code sends these and owns what each answer
+ * does; Claude only reads the reply and passes it on via answer_pending_choice.
  */
-async function describePendingChoice(phone: string): Promise<string | null> {
-  const [alternativeOffer, stockUnavailableOffer, waitlistOffer, restockOffer] = await Promise.all([
+type PendingChoice =
+  | { kind: 'vehicle_confirm'; offer: Offer<typeof sessionService.getPendingVehicleConfirm>; description: string }
+  | {
+      kind: 'alternative_pick';
+      offer: Offer<typeof sessionService.getPendingAlternativeOffer>;
+      options: Product[];
+      description: string;
+    }
+  | { kind: 'alternatives_or_waitlist'; offer: Offer<typeof sessionService.getPendingStockUnavailableOffer>; description: string }
+  | { kind: 'waitlist_opt_in'; offer: Offer<typeof sessionService.getPendingWaitlistOffer>; description: string }
+  | { kind: 'restock_reorder'; offer: Offer<typeof sessionService.getPendingRestockOrderOffer>; description: string };
+
+/**
+ * Finds the pending choice to answer, if any. A vehicle read from a photo
+ * comes first (it's the question just asked); then the old router's order:
+ * an open alternatives list first, a restock offer last.
+ */
+async function getPendingChoice(phone: string): Promise<PendingChoice | null> {
+  const [vehicleConfirm, alternativeOffer, options, stockUnavailableOffer, waitlistOffer, restockOffer] = await Promise.all([
+    sessionService.getPendingVehicleConfirm(phone),
     sessionService.getPendingAlternativeOffer(phone),
+    sessionService.getPendingOptions(phone),
     sessionService.getPendingStockUnavailableOffer(phone),
     sessionService.getPendingWaitlistOffer(phone),
     sessionService.getPendingRestockOrderOffer(phone),
   ]);
-  if (alternativeOffer) return `alternative_pick for order ${alternativeOffer.orderNumber} (list already sent)`;
-  if (stockUnavailableOffer) {
-    return `alternatives_or_waitlist for order ${stockUnavailableOffer.orderNumber} (${stockUnavailableOffer.productName} unavailable, buttons already sent)`;
+  if (vehicleConfirm) {
+    return {
+      kind: 'vehicle_confirm',
+      offer: vehicleConfirm,
+      description: `vehicle_confirm: vehicle read from their document photo (${vehicleConfirm.description}), already saved; Sim/Não buttons already sent`,
+    };
   }
-  if (waitlistOffer) return `waitlist_opt_in for ${waitlistOffer.productName} (buttons already sent)`;
-  if (restockOffer) return `restock_reorder for ${restockOffer.productName} (buttons already sent)`;
+  // The list's options expire with the offer; without them a pick can't be resolved.
+  if (alternativeOffer && options?.length) {
+    // Only a basket item's list has a skip row (product.service's
+    // buildAlternativeListRows); a single-item order's list doesn't.
+    const skipRow = alternativeOffer.itemId !== undefined
+      ? ` and a skip row (${options.length + 1})`
+      : ' (no skip row)';
+    return {
+      kind: 'alternative_pick',
+      offer: alternativeOffer,
+      options: options as Product[],
+      description:
+        `alternative_pick for order ${alternativeOffer.orderNumber}: list already sent with ` +
+        `${options.length} alternatives (rows 1-${options.length})${skipRow}`,
+    };
+  }
+  if (stockUnavailableOffer) {
+    return {
+      kind: 'alternatives_or_waitlist',
+      offer: stockUnavailableOffer,
+      description: `alternatives_or_waitlist for order ${stockUnavailableOffer.orderNumber} (${stockUnavailableOffer.productName} unavailable, buttons already sent)`,
+    };
+  }
+  if (waitlistOffer) {
+    return { kind: 'waitlist_opt_in', offer: waitlistOffer, description: `waitlist_opt_in for ${waitlistOffer.productName} (buttons already sent)` };
+  }
+  if (restockOffer) {
+    return { kind: 'restock_reorder', offer: restockOffer, description: `restock_reorder for ${restockOffer.productName} (buttons already sent)` };
+  }
   return null;
+}
+
+/**
+ * Hands the customer's answer to the product.service handler that owns the
+ * pending choice. The handlers parse plain replies, so the choice is passed
+ * as the reply they already understand ("1".."N" for a list row, "yes"/"no"
+ * for buttons). Returns false when the answer doesn't fit the choice.
+ */
+async function answerPendingChoice(
+  phone: string,
+  pending: PendingChoice,
+  choice: 'yes' | 'no' | 'option',
+  optionNumber: number | null
+): Promise<boolean> {
+  switch (pending.kind) {
+    case 'vehicle_confirm':
+      // Answered in executeTool (no customer message is sent here).
+      return false;
+    case 'alternative_pick': {
+      // "no" = the skip row (always the last one), which only a basket item's list has.
+      const hasSkipRow = pending.offer.itemId !== undefined;
+      const lastRow = pending.options.length + (hasSkipRow ? 1 : 0);
+      const row = choice === 'no' ? (hasSkipRow ? lastRow : null) : optionNumber;
+      if (!row || row < 1 || row > lastRow) return false;
+      return productService.processAlternativeSelection(phone, String(row), null, pending.options, pending.offer);
+    }
+    case 'alternatives_or_waitlist': {
+      if (choice === 'option') return false;
+      const customer = await getCustomerByPhone(phone);
+      const firstName = customer?.name?.split(' ')[0] || 'Cliente';
+      return productService.processStockUnavailableChoice(phone, choice, pending.offer, firstName);
+    }
+    case 'waitlist_opt_in':
+      if (choice === 'option') return false;
+      return productService.processWaitlistOptIn(phone, choice, pending.offer);
+    case 'restock_reorder':
+      if (choice === 'option') return false;
+      return productService.processRestockOrderChoice(phone, choice, pending.offer);
+  }
 }
 
 const UNIVERSAL_TOOLS = new Set([
@@ -540,12 +668,45 @@ const STATE_ALLOWED_TOOLS: Record<ConversationState, Set<string>> = {
   ]),
 };
 
-function getToolsForState(state: ConversationState): Anthropic.Tool[] {
+/**
+ * `hasPendingChoice` adds answer_pending_choice in any state: a restock
+ * offer can arrive long after the last order, not only in UNAVAILABLE.
+ */
+function getToolsForState(state: ConversationState, hasPendingChoice: boolean): Anthropic.Tool[] {
   const allowed = STATE_ALLOWED_TOOLS[state];
-  const filtered = TOOLS.filter((t) => UNIVERSAL_TOOLS.has(t.name) || allowed.has(t.name));
+  const filtered = TOOLS.filter(
+    (t) =>
+      UNIVERSAL_TOOLS.has(t.name) ||
+      allowed.has(t.name) ||
+      (hasPendingChoice && t.name === 'answer_pending_choice')
+  );
   return filtered.map((tool, index) =>
     index === filtered.length - 1 ? { ...tool, cache_control: { type: 'ephemeral' } } : tool
   );
+}
+
+/** Deletes the last search's offers and out-of-stock match (and the offers' timestamp). */
+async function clearSearchLeftovers(phone: string): Promise<void> {
+  await Promise.all([
+    deleteKey(`ai_last_offers:${phone}`),
+    deleteKey(`ai_last_offers_at:${phone}`),
+    deleteKey(`ai_last_oos:${phone}`),
+  ]);
+}
+
+/**
+ * True when cached offers still mean "the customer is choosing": there are some,
+ * and they were saved after the customer's latest order. Offers without a
+ * timestamp (saved before it existed) count as stale once any order exists.
+ */
+function hasFreshOffers(
+  offerCount: number,
+  offersSavedAt: number | null,
+  latestOrderCreatedAt: Date | string | undefined
+): boolean {
+  if (offerCount === 0) return false;
+  if (!latestOrderCreatedAt) return true;
+  return (offersSavedAt ?? 0) > new Date(latestOrderCreatedAt).getTime();
 }
 
 function deriveConversationState(params: {
@@ -622,8 +783,9 @@ async function buildStateContext(phone: string): Promise<{
   conversation: Conversation;
   state: ConversationState;
   snapshot: string;
+  hasPendingChoice: boolean;
 }> {
-  const [conversation, customer, vehicles, ordersRes, redisBasket, lastOffers] = await Promise.all([
+  const [conversation, customer, vehicles, ordersRes, redisBasket, lastOffers, lastOffersAt] = await Promise.all([
     getOrCreateActiveConversation(phone),
     getCustomerByPhone(phone),
     getCustomerVehicles(phone),
@@ -637,6 +799,7 @@ async function buildStateContext(phone: string): Promise<{
     ),
     getJSON<PendingBasket>(`ai_basket:${phone}`),
     getJSON<Array<{ offer_id: number }>>(`ai_last_offers:${phone}`),
+    getJSON<number>(`ai_last_offers_at:${phone}`),
   ]);
 
   const dbBasket = (conversation.state_data?.pending_basket as PendingBasket | undefined) ?? null;
@@ -645,13 +808,13 @@ async function buildStateContext(phone: string): Promise<{
     await setJSON(`ai_basket:${phone}`, dbBasket, SESSION_TTL);
   }
 
-  const pendingChoice = await describePendingChoice(phone);
+  const pendingChoice = await getPendingChoice(phone);
   const state = deriveConversationState({
     customer,
     vehicleCount: vehicles.length,
     orders: ordersRes.rows,
     pendingBasket,
-    hasRecentOffers: (lastOffers?.length ?? 0) > 0,
+    hasRecentOffers: hasFreshOffers(lastOffers?.length ?? 0, lastOffersAt, ordersRes.rows[0]?.created_at),
   });
 
   if (conversation.state !== state) {
@@ -680,11 +843,11 @@ async function buildStateContext(phone: string): Promise<{
       engine_number: v.engine_number,
     })),
     pending_basket: pendingBasket ?? null,
-    pending_choice: pendingChoice,
+    pending_choice: pendingChoice?.description ?? null,
     active_orders: ordersRes.rows,
   });
 
-  return { conversation, state, snapshot };
+  return { conversation, state, snapshot, hasPendingChoice: pendingChoice !== null };
 }
 
 /**
@@ -706,7 +869,27 @@ function normalizePartType(value: unknown): string | null {
 // WhatsApp list-row titles are cut at 24 characters (whatsapp.service clampLabel).
 const LIST_ROW_TITLE_LIMIT = 24;
 
-type LastOffer = { offer_id: number; name: string; reference?: string | null; brand?: string | null };
+type LastOffer = {
+  offer_id: number;
+  name: string;
+  reference?: string | null;
+  brand?: string | null;
+  supplier?: string | null;
+  image_url?: string | null;
+};
+
+/**
+ * The image to show for a card/header. A product's photo always comes from
+ * our own offer record, never from the model (it once invented
+ * "https://example.com/placeholder.png": Meta accepted the message, could not
+ * fetch the image and silently dropped it). Without an offer, only our own
+ * catalog paths are accepted.
+ */
+function trustedImageUrl(offer: LastOffer | undefined, modelUrl: unknown): string | undefined {
+  if (offer) return offer.image_url || undefined;
+  const url = String(modelUrl || '').trim();
+  return url.startsWith('/v1/media/catalog/') ? url : undefined;
+}
 
 /** The offers search_catalog returned this session, keyed by offer_id. */
 async function getLastOffersById(phone: string): Promise<Map<number, LastOffer>> {
@@ -721,12 +904,17 @@ async function getLastOffersById(phone: string): Promise<Map<number, LastOffer>>
  */
 function offerRowTitle(offer: LastOffer): string {
   const fits = (s: string) => s.length > 0 && [...s].length <= LIST_ROW_TITLE_LIMIT;
-  const candidates = [
-    offer.name,
-    [offer.brand, offer.reference].filter(Boolean).join(' '),
-    offer.reference ?? '',
-  ].map((s) => s.trim());
-  return candidates.find(fits) ?? offer.name;
+  const name = offer.name.trim();
+  // The row description already shows "Ref …", so the reference is the first
+  // thing to drop from a long name ("Cabin Filter Kia 97133-07010" → "Cabin Filter Kia").
+  const withoutRef = offer.reference
+    ? name.replace(offer.reference, '').replace(/\s{2,}/g, ' ').trim()
+    : name;
+  const candidates = [name, withoutRef];
+  const found = candidates.find(fits);
+  if (found) return found;
+  // Still too long: shorten the name rather than showing only the reference.
+  return [...withoutRef].slice(0, LIST_ROW_TITLE_LIMIT - 1).join('').trimEnd() + '…';
 }
 
 /**
@@ -743,6 +931,149 @@ function findBasketPartIndex(basket: PendingBasket, part: unknown): number {
   return parts.findIndex((p) => p.includes(wanted) || wanted.includes(p));
 }
 
+/** Lower-cased, singularised words of a part or product name, for loose matching. */
+function partWords(s: string): string[] {
+  return s
+    .toLowerCase()
+    .split(/[^a-z0-9à-ÿ]+/)
+    .filter((w) => w.length > 2)
+    .map((w) => w.replace(/s$/, ''));
+}
+
+/**
+ * The remaining basket part a product or request name matches best by shared
+ * words ("Front Brake Pads Toyota" → "front brake pads"). `full` is true when
+ * every word of the part appears in the name. -1 when nothing is shared.
+ */
+function matchBasketPartByName(basket: PendingBasket, name: string): { index: number; full: boolean } {
+  const nameWords = new Set(partWords(name));
+  let best = { index: -1, full: false, score: 0 };
+  basket.remaining_parts.forEach((part, index) => {
+    const words = partWords(part);
+    const hits = words.filter((w) => nameWords.has(w)).length;
+    const full = words.length > 0 && hits === words.length;
+    // A full match always beats a partial one ("oil filter" over "air filter").
+    const score = hits + (full ? 100 : 0);
+    if (hits > 0 && score > best.score) best = { index, full, score };
+  });
+  return { index: best.index, full: best.full };
+}
+
+/** What the model needs to know about the basket after a change. */
+function basketProgress(basket: PendingBasket) {
+  const readyToOrder = basket.remaining_parts.length === 0;
+  return {
+    remaining_parts: basket.remaining_parts,
+    nextPart: basket.remaining_parts[0] ?? null,
+    selected_items: basket.selected_items,
+    skipped_parts: basket.skipped_parts,
+    readyToOrder,
+    ...(readyToOrder ? { allSelectedOfferIds: basket.selected_items.map((i) => i.offer_id) } : {}),
+  };
+}
+
+/**
+ * Records a picked offer in the active basket. Without a named part the
+ * offer is filed under the remaining part its product name matches (else the
+ * current part). Picking an offer that's already in the basket is a no-op,
+ * so a code-recorded tap and a model call can't file it twice.
+ */
+async function recordBasketPick(phone: string, offerId: number, part?: unknown): Promise<Record<string, unknown>> {
+  const basket = await getJSON<PendingBasket>(`ai_basket:${phone}`);
+  if (!basket) return { ok: false, error: 'No active multi-product basket. Call start_basket first (or create_order for single-product).' };
+
+  const product = await getProductById(offerId);
+  if (!product) return { ok: false, error: `Offer ID ${offerId} not found or inactive.` };
+
+  const already = basket.selected_items.find((i) => i.offer_id === offerId);
+  if (already) return { ok: true, alreadySelected: true, selected: already, ...basketProgress(basket) };
+
+  if (basket.remaining_parts.length === 0) {
+    return { ok: false, error: 'Every basket part is already resolved. Call create_order now.' };
+  }
+  let index: number;
+  if (typeof part === 'string' && part.trim()) {
+    index = findBasketPartIndex(basket, part);
+    if (index < 0) {
+      return {
+        ok: false,
+        error: `Part "${part}" is not in remaining_parts (${basket.remaining_parts.join(', ')}). Pass one of those exactly, or omit part.`,
+      };
+    }
+  } else {
+    const match = matchBasketPartByName(basket, product.name);
+    index = match.index >= 0 ? match.index : 0;
+  }
+
+  const [matchedPart] = basket.remaining_parts.splice(index, 1);
+  const selected = { part: matchedPart || product.name, offer_id: offerId, name: product.name };
+  basket.selected_items.push(selected);
+  await setJSON(`ai_basket:${phone}`, basket, SESSION_TTL);
+  await syncBasketToConversation(phone, basket);
+  return { ok: true, selected, ...basketProgress(basket) };
+}
+
+/**
+ * Moves one remaining part to skipped. When every part is skipped and nothing
+ * was picked there's no order to create, so the basket is dropped.
+ */
+async function skipBasketPart(phone: string, basket: PendingBasket, index: number): Promise<Record<string, unknown>> {
+  const [skipped] = basket.remaining_parts.splice(index, 1);
+  basket.skipped_parts.push(skipped);
+  if (basket.remaining_parts.length === 0 && basket.selected_items.length === 0) {
+    await deleteKey(`ai_basket:${phone}`);
+    await syncBasketToConversation(phone, null);
+    return {
+      ok: true,
+      basketClosed: true,
+      skipped_parts: basket.skipped_parts,
+      note: 'Every part was skipped — no order to create. Offer further help (do not mention the basket).',
+    };
+  }
+  await setJSON(`ai_basket:${phone}`, basket, SESSION_TTL);
+  await syncBasketToConversation(phone, basket);
+  return { ok: true, skipped, ...basketProgress(basket) };
+}
+
+/**
+ * After a waitlist or supplier inquiry inside a basket, drops the part it was
+ * for so the next pick isn't filed under it. Only on a clear match; null when
+ * there's no basket or no part matches.
+ */
+async function skipBasketPartFor(phone: string, requested: string): Promise<Record<string, unknown> | null> {
+  const basket = await getJSON<PendingBasket>(`ai_basket:${phone}`);
+  if (!basket || !requested.trim() || basket.remaining_parts.length === 0) return null;
+  let index = findBasketPartIndex(basket, requested);
+  if (index < 0) {
+    const match = matchBasketPartByName(basket, requested);
+    index = match.full ? match.index : -1;
+  }
+  return index >= 0 ? skipBasketPart(phone, basket, index) : null;
+}
+
+/** Product option ids the model invents (offer_577, order_404, 349) → select_offer_<id>. */
+async function canonicalOfferIds(phone: string, ids: string[]): Promise<string[]> {
+  const offers = await getLastOffersById(phone);
+  return ids.map((id) => {
+    const m = id.match(/^(?:select_offer_|offer_|order_|select_|add_|product_|item_)?(\d+)$/i);
+    return m && offers.has(Number(m[1])) ? `select_offer_${m[1]}` : id;
+  });
+}
+
+/** An error when a customer-facing text carries an internal tag. */
+function internalTagError(body: string): string | null {
+  if (/\[(SELECTED_OFFER_ID|tap_id|SYSTEM)\b/i.test(body) || /\[(list|carousel|template)\s*:/i.test(body)) {
+    return 'Internal tags ([SELECTED_OFFER_ID: …], [tap_id: …], [SYSTEM NOTE], [list: …]) must never reach the customer. To show options call reply_list or reply_buttons; otherwise remove the tag.';
+  }
+  return null;
+}
+
+const OUT_OF_STOCK_TEXT =
+  /(out of stock|not in stock|no [^.?!]{0,60} in stock|not available|sem stock|fora de stock|esgotad|indispon[ií]ve|não temos [^.?!]{0,60}stock|nao temos [^.?!]{0,60}stock)/i;
+const OUT_OF_STOCK_BUTTON_IDS = new Set(['switch_part_type', 'check_suppliers', 'join_waitlist']);
+const NO_SEARCH_ERROR =
+  'You have not called search_catalog in this turn. Search this part with the chosen part type first; only say it is unavailable if that search returns nothing.';
+
 async function executeTool(
   phone: string,
   name: string,
@@ -751,6 +1082,7 @@ async function executeTool(
     replySent: boolean;
     orderCreated: boolean;
     searchJustRan: boolean;
+    searchedThisTurn: boolean;
     turnOffers: Array<{
       offer_id: number;
       name: string;
@@ -771,6 +1103,9 @@ async function executeTool(
     case 'reply_text': {
       const body = normalizeWhatsAppText(String(input.body || '').trim());
       if (!body) return { ok: false, error: 'Empty body' };
+      const tagError = internalTagError(body);
+      if (tagError) return { ok: false, error: tagError };
+      if (!state.searchedThisTurn && OUT_OF_STOCK_TEXT.test(body)) return { ok: false, error: NO_SEARCH_ERROR };
       if (/\[[^\]]+[|/][^\]]+\]/.test(body)) {
         return {
           ok: false,
@@ -804,17 +1139,27 @@ async function executeTool(
       const body = normalizeWhatsAppText(String(input.body || '').trim());
       const buttons = Array.isArray(input.buttons) ? input.buttons.slice(0, 3) : [];
       if (!body || !buttons.length) return { ok: false, error: 'body and 1-3 buttons required' };
+      const tagError = internalTagError(body);
+      if (tagError) return { ok: false, error: tagError };
       const titles = buttons.map((b: any) => String(b.title || '').trim());
-      const ids = buttons.map((b: any) => String(b.id || '').trim());
-      const media = await resolveMediaTarget(input.header_image_url);
-      const res = await sendWhatsAppButtons(
+      const ids = await canonicalOfferIds(phone, buttons.map((b: any) => String(b.id || '').trim()));
+      if (!state.searchedThisTurn && ids.some((id) => OUT_OF_STOCK_BUTTON_IDS.has(id))) {
+        return { ok: false, error: NO_SEARCH_ERROR };
+      }
+      // One product: show its own photo (added even if the model left it out).
+      const offerIds = ids.filter((id) => /^select_offer_\d+$/.test(id));
+      const headerOffer =
+        offerIds.length === 1
+          ? (await getLastOffersById(phone)).get(Number(offerIds[0].slice('select_offer_'.length)))
+          : undefined;
+      const media = await resolveMediaTarget(trustedImageUrl(headerOffer, input.header_image_url));
+      await sendWhatsAppButtons(
         phone,
         body,
         titles,
         ids,
         media ? { type: 'image', ...media } : undefined
       );
-      await sessionService.saveActivePromptId(phone, res?.messages?.[0]?.id);
       state.replySent = true;
       return { ok: true, sent: 'buttons', count: buttons.length };
     }
@@ -824,6 +1169,8 @@ async function executeTool(
       const buttonText = String(input.button_text || 'Opções').trim();
       const rows = Array.isArray(input.rows) ? input.rows.slice(0, 10) : [];
       if (!body || !rows.length) return { ok: false, error: 'body and 1-10 rows required' };
+      const tagError = internalTagError(body);
+      if (tagError) return { ok: false, error: tagError };
       const isMainMenu =
         rows.some((r: any) => String(r.id || '').trim() === 'search_parts') &&
         rows.some((r: any) => String(r.id || '').trim() === 'order_status' || String(r.id || '').trim() === 'lang_switch');
@@ -846,18 +1193,47 @@ async function executeTool(
             ];
       } else {
         const offersById = await getLastOffersById(phone);
-        formattedRows = rows.map((r: any) => {
-          const id = String(r.id || '').trim();
-          const offer = offersById.get(Number(id.match(/(\d+)$/)?.[1]));
+        const rowIds = await canonicalOfferIds(phone, rows.map((r: any) => String(r.id || '').trim()));
+        const rowOffers = rowIds.map((id) => offersById.get(Number(id.match(/(\d+)$/)?.[1])));
+        formattedRows = rows.map((r: any, i: number) => {
+          const id = rowIds[i];
+          const offer = rowOffers[i];
+          let description = r.description ? String(r.description).trim() : '';
+          // The same part from two suppliers reads identically: name the supplier.
+          const sameRef = offer && rowOffers.some((o, j) => j !== i && o && o.reference === offer.reference);
+          if (sameRef && offer?.supplier && !description.includes(offer.supplier)) {
+            description = [description, offer.supplier].filter(Boolean).join(' · ').slice(0, 72);
+          }
           return {
             id,
             title: offer ? offerRowTitle(offer) : String(r.title || '').trim(),
-            ...(r.description ? { description: String(r.description).trim() } : {}),
+            ...(description ? { description } : {}),
           };
         });
+
+        // 2–10 products that all have a photo: show them as a carousel instead.
+        // reply_carousel falls back to this same list if Meta refuses it.
+        const allProductsWithImages =
+          formattedRows.length >= 2 &&
+          rowOffers.every((o) => !!o?.image_url) &&
+          formattedRows.every((r) => r.id.startsWith('select_offer_'));
+        if (allProductsWithImages) {
+          const customer = await getCustomerByPhone(phone);
+          const selectLabel = customer?.locale === 'en' ? 'Select' : 'Escolher';
+          return executeTool(phone, 'reply_carousel', {
+            body,
+            fallback_list_button_text: buttonText,
+            cards: formattedRows.map((r, i) => ({
+              button_id: r.id,
+              button_title: selectLabel,
+              title: rowOffers[i]!.name,
+              image_url: rowOffers[i]!.image_url,
+              body_text: [`*${rowOffers[i]!.name}*`, r.description].filter(Boolean).join('\n').slice(0, 160),
+            })),
+          }, state);
+        }
       }
-      const res = await sendWhatsAppList(phone, body, buttonText, formattedRows);
-      await sessionService.saveActivePromptId(phone, res?.messages?.[0]?.id);
+      await sendWhatsAppList(phone, body, buttonText, formattedRows);
       state.replySent = true;
       return { ok: true, sent: 'list', count: formattedRows.length };
     }
@@ -868,15 +1244,15 @@ async function executeTool(
       const fallbackBtn = String(input.fallback_list_button_text || 'Ver opções').trim();
       if (!body || cards.length < 2) return { ok: false, error: 'body and at least 2 cards required' };
 
-      const lastOffers =
-        (await getJSON<Array<{ offer_id: number; name: string }>>(`ai_last_offers:${phone}`)) ?? [];
-      const offerNameById = new Map<number, string>(lastOffers.map((o) => [o.offer_id, o.name]));
+      const offersById = await getLastOffersById(phone);
+      const offerNameById = new Map<number, string>([...offersById].map(([id, o]) => [id, o.name]));
+      const cardIds = await canonicalOfferIds(phone, cards.map((c: any) => String(c.button_id || '').trim()));
       const isGenericLabel = (s: string) =>
         /^(select|order|choose|buy|pick|selecionar|encomendar|escolher|ver)$/i.test(s.trim());
 
       const resolvedCards = await Promise.all(
-        cards.map(async (c: any) => {
-          const buttonId = String(c.button_id || '').trim();
+        cards.map(async (c: any, i: number) => {
+          const buttonId = cardIds[i];
           const buttonTitle = String(c.button_title || '').trim();
           const bodyText = normalizeWhatsAppText(String(c.body_text || '').trim());
           const explicitTitle = String(c.title || '').trim();
@@ -890,7 +1266,9 @@ async function executeTool(
             firstBodyLine ||
             buttonTitle;
           return {
-            media: await resolveMediaTarget(c.image_url),
+            media: await resolveMediaTarget(
+              trustedImageUrl(offersById.get(Number(buttonId.match(/^select_offer_(\d+)$/)?.[1])), c.image_url)
+            ),
             bodyText,
             buttonId,
             buttonTitle,
@@ -902,7 +1280,7 @@ async function executeTool(
       const allHaveMedia = resolvedCards.every((c) => !!c.media);
       if (allHaveMedia) {
         try {
-          const res = await sendWhatsAppCarousel(
+          await sendWhatsAppCarousel(
             phone,
             body,
             resolvedCards.map((c) => ({
@@ -913,7 +1291,6 @@ async function executeTool(
               buttonTitle: c.buttonTitle,
             }))
           );
-          await sessionService.saveActivePromptId(phone, res?.messages?.[0]?.id);
           state.replySent = true;
           return { ok: true, sent: 'carousel', count: resolvedCards.length };
         } catch {
@@ -931,7 +1308,6 @@ async function executeTool(
         }
       }
 
-      const offersById = await getLastOffersById(phone);
       const fallbackRows = resolvedCards.map((c) => ({
         id: c.buttonId,
         title: (() => {
@@ -940,8 +1316,7 @@ async function executeTool(
         })(),
         description: c.bodyText.replace(/\n+/g, ' ').slice(0, 72),
       }));
-      const listRes = await sendWhatsAppList(phone, body, fallbackBtn, fallbackRows);
-      await sessionService.saveActivePromptId(phone, listRes?.messages?.[0]?.id);
+      await sendWhatsAppList(phone, body, fallbackBtn, fallbackRows);
       state.replySent = true;
       return { ok: true, sent: 'list_fallback', count: fallbackRows.length };
     }
@@ -958,8 +1333,14 @@ async function executeTool(
     case 'save_customer_profile': {
       const updates: Record<string, unknown> = {};
       const errors: string[] = [];
+      const savedCustomer = await getCustomerByPhone(phone);
 
-      if (typeof input.name === 'string' && input.name.trim()) {
+      // A name already on file (Claude re-sends it most turns) is not a change.
+      const sameName =
+        typeof input.name === 'string' &&
+        savedCustomer?.registration_status === 'complete' &&
+        input.name.trim().toLowerCase() === (savedCustomer.name ?? '').trim().toLowerCase();
+      if (typeof input.name === 'string' && input.name.trim() && !sameName) {
         const cleaned = input.name
           .trim()
           .replace(/^(?:my name is|i am|i'm|o meu nome é|eu sou|chamo-me)\s+/i, '')
@@ -982,19 +1363,32 @@ async function executeTool(
           updates.nif = nif;
         }
       }
-      if (typeof input.address === 'string' && input.address.trim()) {
+      // The same address sent again (e.g. alongside the NIF) is not a change:
+      // re-saving it would clear the pin shared with it.
+      const savedAddress = savedCustomer?.address?.trim().toLowerCase();
+      if (
+        typeof input.address === 'string' &&
+        input.address.trim() &&
+        input.address.trim().toLowerCase() !== savedAddress
+      ) {
         const addr = input.address.trim();
         const check = await validationService.validateFreeText('address', addr);
         if (!check.valid) {
           errors.push(check.reason || 'Invalid address.');
         } else {
           updates.address = addr;
+          // A pin shared in the last 30 min belongs to this address; with no
+          // pin the old coordinates would point somewhere else, so clear them.
+          const pin = await sessionService.getSharedLocation(phone);
+          updates.address_lat = pin?.latitude ?? null;
+          updates.address_lng = pin?.longitude ?? null;
         }
       }
 
       if (errors.length) return { ok: false, errors };
       if (Object.keys(updates).length) {
         await updateCustomer(phone, updates);
+        if ('address' in updates) await sessionService.clearSharedLocation(phone);
       }
       return { ok: true, updated: updates };
     }
@@ -1040,6 +1434,13 @@ async function executeTool(
       if (!makeCheck.valid) return { ok: false, error: makeCheck.reason || 'Invalid vehicle make.' };
       if (!modelCheck.valid) return { ok: false, error: modelCheck.reason || 'Invalid vehicle model.' };
 
+      // Same car already on file (e.g. the model called this twice): keep the one row.
+      const same = (x: unknown, y: string) => String(x ?? '').trim().toLowerCase() === y.toLowerCase();
+      const existing = (await getCustomerVehicles(phone)).find(
+        (v) => same(v.make, make) && same(v.model, model) && same(v.year, year)
+      );
+      if (existing) return { ok: true, alreadyOnFile: true, saved: { make, model, year } };
+
       await saveVehicleSession(phone, {
         make,
         model,
@@ -1051,6 +1452,20 @@ async function executeTool(
 
     case 'search_catalog': {
       let query = String(input.query || '').trim();
+      // In a basket only the current part may be searched, so one list never
+      // mixes parts. A query that matches no basket part (a synonym) is allowed.
+      const activeBasket = await getJSON<PendingBasket>(`ai_basket:${phone}`);
+      if (activeBasket && activeBasket.remaining_parts.length > 1) {
+        const exact = findBasketPartIndex(activeBasket, query);
+        const index = exact >= 0 ? exact : matchBasketPartByName(activeBasket, query).index;
+        if (index > 0) {
+          return {
+            ok: false,
+            error: `Search one part at a time. The current basket part is "${activeBasket.remaining_parts[0]}" — search and show only that now; "${activeBasket.remaining_parts[index]}" comes later.`,
+          };
+        }
+      }
+      state.searchedThisTurn = true;
       let productType = normalizePartType(input.product_type);
       const partTypeRegex = /\b(oem|aftermarket|second\s*hand|original)\b/i;
       const typeMatch = query.match(partTypeRegex);
@@ -1097,6 +1512,7 @@ async function executeTool(
         for (const item of mapped) mergedMap.set(item.offer_id, item);
         const mergedOffers = Array.from(mergedMap.values()).slice(-30);
         await setJSON(`ai_last_offers:${phone}`, mergedOffers, SESSION_TTL);
+        await setJSON(`ai_last_offers_at:${phone}`, Date.now(), SESSION_TTL);
 
         const existingIds = new Set(state.turnOffers.map((o) => o.offer_id));
         for (const item of mapped) {
@@ -1117,6 +1533,11 @@ async function executeTool(
         vehicle,
         productType,
       });
+      // Remembered so join_waitlist works on the next turn, when the
+      // customer taps "Join waitlist" and Claude no longer has this id.
+      if (outOfStock) {
+        await setJSON(`ai_last_oos:${phone}`, { id: outOfStock.id, name: outOfStock.name, query }, SESSION_TTL);
+      }
       return {
         inStockCount: 0,
         products: [],
@@ -1156,6 +1577,13 @@ async function executeTool(
       if (parts.length < 2) {
         return { ok: false, error: 'At least 2 parts are required to start a multi-product basket.' };
       }
+      const current = await getJSON<PendingBasket>(`ai_basket:${phone}`);
+      if (current && current.selected_items.length > 0) {
+        return {
+          ok: false,
+          error: `A basket with picks is already in progress (remaining: ${current.remaining_parts.join(', ') || 'none'}). Continue it; call cancel_basket first only if the customer replaced the whole request.`,
+        };
+      }
       const basket: PendingBasket = {
         part_type: normalizePartType(input.part_type),
         vehicle: input.vehicle_make
@@ -1182,42 +1610,7 @@ async function executeTool(
     case 'basket_select_item': {
       const offerId = Number(input.offer_id);
       if (!Number.isInteger(offerId)) return { ok: false, error: 'Valid integer offer_id is required.' };
-      const basket = await getJSON<PendingBasket>(`ai_basket:${phone}`);
-      if (!basket) return { ok: false, error: 'No active multi-product basket. Call start_basket first (or create_order for single-product).' };
-
-      const product = await getProductById(offerId);
-      if (!product) return { ok: false, error: `Offer ID ${offerId} not found or inactive.` };
-
-      if (basket.remaining_parts.length === 0) {
-        return { ok: false, error: 'Every basket part is already resolved. Call create_order now.' };
-      }
-      const removeIdx = findBasketPartIndex(basket, input.part);
-      if (removeIdx < 0) {
-        return {
-          ok: false,
-          error: `Part "${input.part}" is not in remaining_parts (${basket.remaining_parts.join(', ')}). Pass one of those exactly, or omit part for the current one (${basket.remaining_parts[0]}).`,
-        };
-      }
-
-      const [matchedPart] = basket.remaining_parts.splice(removeIdx, 1);
-      basket.selected_items.push({
-        part: matchedPart || product.name,
-        offer_id: offerId,
-        name: product.name,
-      });
-      await setJSON(`ai_basket:${phone}`, basket, SESSION_TTL);
-      await syncBasketToConversation(phone, basket);
-
-      const readyToOrder = basket.remaining_parts.length === 0;
-      return {
-        ok: true,
-        selected: { part: matchedPart || product.name, offer_id: offerId, name: product.name },
-        remaining_parts: basket.remaining_parts,
-        nextPart: basket.remaining_parts[0] ?? null,
-        selected_items: basket.selected_items,
-        readyToOrder,
-        ...(readyToOrder ? { allSelectedOfferIds: basket.selected_items.map((i) => i.offer_id) } : {}),
-      };
+      return recordBasketPick(phone, offerId, input.part);
     }
 
     case 'basket_skip_item': {
@@ -1226,41 +1619,14 @@ async function executeTool(
       if (basket.remaining_parts.length === 0) {
         return { ok: false, error: 'No remaining parts to skip.' };
       }
-      const removeIdx = findBasketPartIndex(basket, input.part);
-      if (removeIdx < 0) {
+      const index = findBasketPartIndex(basket, input.part);
+      if (index < 0) {
         return {
           ok: false,
           error: `Part "${input.part}" is not in remaining_parts (${basket.remaining_parts.join(', ')}).`,
         };
       }
-      const [skipped] = basket.remaining_parts.splice(removeIdx, 1);
-      basket.skipped_parts.push(skipped);
-
-      // Every part skipped and nothing picked: there's no order to create,
-      // so drop the basket instead of leaving it to block the next request.
-      if (basket.remaining_parts.length === 0 && basket.selected_items.length === 0) {
-        await deleteKey(`ai_basket:${phone}`);
-        await syncBasketToConversation(phone, null);
-        return {
-          ok: true,
-          basketClosed: true,
-          skipped_parts: basket.skipped_parts,
-          note: 'Every part was skipped — no order to create. Tell the customer and offer further help.',
-        };
-      }
-
-      await setJSON(`ai_basket:${phone}`, basket, SESSION_TTL);
-      await syncBasketToConversation(phone, basket);
-      const readyToOrder = basket.remaining_parts.length === 0;
-      return {
-        ok: true,
-        remaining_parts: basket.remaining_parts,
-        nextPart: basket.remaining_parts[0] ?? null,
-        selected_items: basket.selected_items,
-        skipped_parts: basket.skipped_parts,
-        readyToOrder,
-        ...(readyToOrder ? { allSelectedOfferIds: basket.selected_items.map((i) => i.offer_id) } : {}),
-      };
+      return skipBasketPart(phone, basket, index);
     }
 
     case 'cancel_basket': {
@@ -1330,6 +1696,9 @@ async function executeTool(
         await deleteKey(`ai_basket:${phone}`);
         await syncBasketToConversation(phone, null);
       }
+      // The search results are used up once they become an order; left behind they
+      // would keep deriving SELECTING for a customer whose order is already done.
+      await clearSearchLeftovers(phone);
 
       await productService.requestStockConfirmation(phone, orderNumber);
       state.orderCreated = true;
@@ -1371,19 +1740,25 @@ async function executeTool(
         },
         `supplier inquiry from ${phone}`
       );
-      return { ok: true };
+      const basket = await skipBasketPartFor(phone, query);
+      return { ok: true, ...(basket ? { basket } : {}) };
     }
 
     case 'join_waitlist': {
-      const productId = Number(input.product_id);
-      if (!Number.isInteger(productId)) return { ok: false, error: 'Invalid product_id.' };
       const query = String(input.search_query || '');
-      await db.query(
-        `INSERT INTO waitlist_requests (customer_phone, product_id, search_query)
-         VALUES ($1, $2, $3)`,
-        [phone, productId, query]
-      );
-      return { ok: true, productId };
+      // Claude often no longer has the offer id when the customer taps
+      // "Join waitlist" (it came from an earlier turn's search): fall back to
+      // the last out-of-stock match search_catalog remembered.
+      const lastOutOfStock = await getJSON<{ id: number; name: string; query: string }>(`ai_last_oos:${phone}`);
+      let productId = Number(input.product_id);
+      if (!Number.isInteger(productId) || productId <= 0) productId = lastOutOfStock?.id ?? 0;
+      const waitlisted = productId > 0 ? await getProductById(productId) : null;
+      if (!waitlisted) {
+        return { ok: false, error: 'No out-of-stock offer to waitlist. Search the part first; pass outOfStockMatch.id as product_id.' };
+      }
+      await addToProductWaitlist(productId, phone);
+      const basket = await skipBasketPartFor(phone, query || waitlisted?.name || '');
+      return { ok: true, productId, ...(basket ? { basket } : {}) };
     }
 
     case 'send_proforma_and_payment_options': {
@@ -1395,6 +1770,16 @@ async function executeTool(
       }
       if (order.status === 'awaiting_stock_confirmation') {
         return { ok: false, error: 'Order is still awaiting admin stock confirmation. Do not send proforma or payment options yet.' };
+      }
+      // The proforma prints the customer's saved details, so they must be complete.
+      const profile = await getCustomerByPhone(phone);
+      const missing = [
+        !profile?.customer_type && 'customer_type',
+        !profile?.address && 'address',
+        profile?.customer_type === 'company' && !profile?.nif && 'nif (required for a company)',
+      ].filter(Boolean);
+      if (missing.length) {
+        return { ok: false, error: `Customer details incomplete: ${missing.join(', ')}. Ask for them and save with save_customer_profile first.` };
       }
       await productService.sendProformaAndAskPayment(phone, orderNumber);
       state.replySent = true;
@@ -1410,8 +1795,17 @@ async function executeTool(
       if (!order || order.customer_phone !== phone) {
         return { ok: false, error: 'Order not found for this customer.' };
       }
+      // Only while the order is waiting for a method (or for proof, so the
+      // customer can still switch e.g. from bank to Multicaixa before paying).
+      if (!['awaiting_payment_method', 'awaiting_bank_subtype', 'awaiting_payment_proof'].includes(order.status)) {
+        return { ok: false, error: `Order ${orderNumber} is "${order.status}", so a payment method can't be chosen now.` };
+      }
+      const paymentMethod = await paymentService.resolvePaymentMethod(phone, method);
+      if (!paymentMethod) {
+        return { ok: false, error: 'method must be bank_transfer, bank_deposit, multicaixa or mobile_pos.' };
+      }
       const amount = await getOrderAmount(orderNumber);
-      await paymentService.confirmMethodAndSendInstructions(phone, orderNumber, amount, method);
+      await paymentService.confirmMethodAndSendInstructions(phone, orderNumber, amount, paymentMethod);
       state.replySent = true;
       return { ok: true, orderNumber, method };
     }
@@ -1433,6 +1827,47 @@ async function executeTool(
       return { recentOrders: rows };
     }
 
+    case 'answer_pending_choice': {
+      const pending = await getPendingChoice(phone);
+      if (!pending) return { ok: false, error: 'There is no pending choice to answer any more.' };
+
+      const choice = input.choice;
+      if (choice !== 'yes' && choice !== 'no' && choice !== 'option') {
+        return { ok: false, error: 'choice must be "yes", "no" or "option".' };
+      }
+      const optionNumber = Number.isInteger(input.option_number) ? Number(input.option_number) : null;
+
+      // A photo-read vehicle: "yes" keeps it, "no" removes exactly that row.
+      // Nothing is sent to the customer here — Claude writes the next reply.
+      if (pending.kind === 'vehicle_confirm') {
+        if (choice === 'option') return { ok: false, error: 'For vehicle_confirm send choice "yes" or "no".' };
+        await sessionService.clearPendingVehicleConfirm(phone);
+        if (choice === 'yes') {
+          return { ok: true, answered: 'vehicle_confirm', vehicleKept: true, next: 'Continue: ask which part they need (or go on with their request).' };
+        }
+        const removed = await deleteVehicle(phone, pending.offer.vehicleId);
+        return {
+          ok: true,
+          answered: 'vehicle_confirm',
+          vehicleRemoved: removed,
+          next: 'Apologise briefly and ask for the correct vehicle: VIN, a clearer document photo, or make/model/year.',
+        };
+      }
+
+      const handled = await answerPendingChoice(phone, pending, choice, optionNumber);
+      if (!handled) {
+        return {
+          ok: false,
+          error:
+            pending.kind === 'alternative_pick'
+              ? `For alternative_pick send choice "option" with option_number 1-${pending.options.length + (pending.offer.itemId !== undefined ? 1 : 0)}${pending.offer.itemId !== undefined ? ', or "no" to skip' : ' (this list has no skip row)'}.`
+              : `For ${pending.kind} send choice "yes" or "no".`,
+        };
+      }
+      state.replySent = true;
+      return { ok: true, answered: pending.kind, messageAlreadySentToCustomer: true };
+    }
+
     default:
       return { error: `Unknown tool: ${name}` };
   }
@@ -1446,8 +1881,9 @@ async function executeTool(
  */
 export async function handleInboundWithSalesAgent(
   phone: string,
-  userContent: string
+  input: string
 ): Promise<boolean> {
+  let userContent = input;
   if (!(await getAiSettings()).enabled) return false;
   if (!(await isAiBudgetAvailable())) {
     logger.warn(`[SALES AGENT] Monthly AI budget reached; falling back for ${phone}`);
@@ -1455,11 +1891,26 @@ export async function handleInboundWithSalesAgent(
   }
 
   try {
+    // A tapped product inside a basket is unambiguous, so code records it
+    // before Claude runs (Claude kept filing picks under the wrong part or
+    // not at all) and tells Claude the result.
+    const pickedOffer = userContent.match(/^\[SELECTED_OFFER_ID: (\d+)\]/);
+    if (pickedOffer && (await getJSON<PendingBasket>(`ai_basket:${phone}`))) {
+      const pick = await recordBasketPick(phone, Number(pickedOffer[1]));
+      logger.info(`[BASKET] ${phone} tap offer ${pickedOffer[1]} → ${JSON.stringify(pick).slice(0, 300)}`);
+      if (pick.ok) {
+        userContent +=
+          `\n[SYSTEM NOTE — not from the customer: this pick is already recorded in the basket: ${JSON.stringify(pick)}. ` +
+          `Do NOT call basket_select_item for it. ${pick.readyToOrder ? 'Every part is resolved: call create_order now.' : 'Continue with nextPart.'}]`;
+      }
+    }
+
     const [context, historyRows] = await Promise.all([
       buildStateContext(phone),
       getRecentMessagesByPhone(phone, 45),
     ]);
     let activeState: ConversationState = context.state;
+    let hasPendingChoice = context.hasPendingChoice;
     const stateSnapshot = context.snapshot;
     logger.info(`[ORCHESTRATOR] ${phone} state=${activeState} input="${userContent.slice(0, 120)}"`);
 
@@ -1487,6 +1938,7 @@ export async function handleInboundWithSalesAgent(
       replySent: false,
       orderCreated: false,
       searchJustRan: false,
+      searchedThisTurn: false,
       turnOffers: [] as Array<{
         offer_id: number;
         name: string;
@@ -1523,7 +1975,7 @@ export async function handleInboundWithSalesAgent(
             text: `LIVE_STATE_SNAPSHOT:\n${stateSnapshot}`,
           },
         ],
-        tools: getToolsForState(activeState),
+        tools: getToolsForState(activeState, hasPendingChoice),
         messages,
       });
 
@@ -1555,6 +2007,9 @@ export async function handleInboundWithSalesAgent(
             logger.error(`[SALES AGENT] Tool ${toolCall.name} failed for ${phone}`, err);
             result = { error: err?.message || 'Tool execution failed' };
           }
+          logger.info(
+            `[TOOL] ${phone} ${toolCall.name} ${JSON.stringify(toolCall.input).slice(0, 300)} → ${JSON.stringify(result).slice(0, 300)}`
+          );
           toolResults.push({
             type: 'tool_result',
             tool_use_id: toolCall.id,
@@ -1567,6 +2022,7 @@ export async function handleInboundWithSalesAgent(
         // (e.g. SEARCHING -> SELECTING right after search_catalog, or ONBOARDING -> SEARCHING).
         const refreshed = await buildStateContext(phone);
         activeState = refreshed.state;
+        hasPendingChoice = refreshed.hasPendingChoice;
         continue;
       }
 
@@ -1592,6 +2048,13 @@ export async function handleInboundWithSalesAgent(
                 }>
               >(`ai_last_offers:${phone}`)) ?? [];
 
+        // In a basket, show only the offers for the current part.
+        const basketNow = await getJSON<PendingBasket>(`ai_basket:${phone}`);
+        if (basketNow && basketNow.remaining_parts.length > 0) {
+          const current = { ...basketNow, remaining_parts: [basketNow.remaining_parts[0]] };
+          const forCurrent = lastOffers.filter((o) => matchBasketPartByName(current, o.name).index === 0);
+          if (forCurrent.length > 0) lastOffers.splice(0, lastOffers.length, ...forCurrent);
+        }
         const lockedLocale = (await getCustomerByPhone(phone))?.locale === 'en' ? 'en' : 'pt';
         if (lastOffers.length >= 2) {
           await executeTool(
@@ -1641,24 +2104,32 @@ export async function handleInboundWithSalesAgent(
         .join('\n\n');
 
       if (replyText) {
-        const hasFakeBrackets = /\[[^\]]+[|/][^\]]+\]/.test(replyText);
+        const hasFakeBrackets = /\[[^\]]+[|/][^\]]+\]/.test(replyText) || internalTagError(replyText) !== null;
+        const hasUnsearchedOutOfStock = !state.searchedThisTurn && OUT_OF_STOCK_TEXT.test(replyText);
         const hasFakeOrder =
           !state.orderCreated &&
           /\b(creating your order|confirming stock|order has been created|individual.*company|payment method)\b/i.test(
             replyText
           );
-        if ((hasFakeBrackets || hasFakeOrder) && round < MAX_ROUNDS - 1) {
+        if ((hasFakeBrackets || hasFakeOrder || hasUnsearchedOutOfStock) && round < MAX_ROUNDS - 1) {
           messages.push(
             { role: 'assistant', content: response.content },
             {
               role: 'user',
-              content:
-                'SYSTEM CORRECTION: Do NOT output raw text with fake brackets or unexecuted order/payment promises. Call the proper tool (create_order, reply_buttons, or reply_list) right now.',
+              content: hasUnsearchedOutOfStock
+                ? `SYSTEM CORRECTION: ${NO_SEARCH_ERROR}`
+                : 'SYSTEM CORRECTION: Do NOT output raw text with markers like [list: …], [A / B], internal tags, or unexecuted order/payment promises. Call the proper tool (reply_list, reply_buttons, create_order) right now.',
             }
           );
           continue;
         }
-        await sendWhatsAppMessage(phone, replyText);
+        // Last resort: never show markers or internal tags to the customer.
+        const cleanText = replyText
+          .replace(/\s*\[(list|carousel|template)\s*:[^\]]*\]/gi, '')
+          .replace(/\s*\[(SELECTED_OFFER_ID|tap_id|SYSTEM)[^\]]*\]/gi, '')
+          .trim();
+        if (!cleanText) return false;
+        await sendWhatsAppMessage(phone, cleanText);
         return true;
       }
       return false;

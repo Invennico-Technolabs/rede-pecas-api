@@ -9,9 +9,6 @@ import { getAiSettings } from "./aiSettings.service.js";
 
 const anthropic = new Anthropic({ apiKey: config.anthropic.apiKey });
 
-
-export const MAX_VALIDATION_ATTEMPTS = 3;
-
 export type FreeTextFieldKind = 'address' | 'vehicleMake' | 'vehicleModel' | 'vehicleYear';
 
 export interface PlausibilityResult {

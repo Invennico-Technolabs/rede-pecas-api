@@ -1,5 +1,5 @@
 import { logger } from '../config/logger.js';
-import { getOrderByNumber, getLatestOrderByStatus, getOrderAmount } from '../models/order.model.js';
+import { getOrderByNumber, getOrderAmount } from '../models/order.model.js';
 import { getCustomerByPhone, Customer } from '../models/customer.model.js';
 import { createAlert } from '../models/alert.model.js';
 import { notifyAdminsWithTemplate } from './whatsapp.service.js';
@@ -80,24 +80,5 @@ export async function processOrderStatusButton(phone: string, buttonReplyId: str
   }
 
   const customer = await getCustomerByPhone(phone);
-  await notifyAdminsAndAckCustomer(order, customer);
-}
-
-/**
- * Handles the "order status"/"where is my order" keyword — always resolves
- * to the customer's most recent approved order, never asking for an order
- * number.
- */
-export async function handleOrderStatusRequest(phone: string, customer: Customer): Promise<void> {
-  const latest = await getLatestOrderByStatus(phone, ['approved']);
-  if (!latest) {
-    const messages = await resolveMessages(phone);
-    await sendReply(phone, messages.order.statusNotFound());
-    return;
-  }
-
-  const order = await getOrderByNumber(latest.number);
-  if (!order) return;
-
   await notifyAdminsAndAckCustomer(order, customer);
 }

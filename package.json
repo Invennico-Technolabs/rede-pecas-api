@@ -12,9 +12,7 @@
     "db:migrate": "node db/migrate.js",
     "db:seed": "node db/migrate.js --seed",
     "db:clear": "node db/clear.js",
-    "docs:flow": "node scripts/generate-flow-doc.js",
     "admin:cli": "node scripts/admin-cli.js",
-    "agent:replay": "node scripts/agent-replay.js",
     "vin:compare": "node scripts/vin-decode-compare.js"
   },
   "dependencies": {
@@ -43,7 +41,6 @@
     "@types/node": "^20.11.24",
     "@types/pdfkit": "^0.13.4",
     "@types/pg": "^8.11.2",
-    "docx": "^9.7.1",
     "eslint": "^10.6.0",
     "tsx": "^4.22.4",
     "typescript": "^5.3.3",
