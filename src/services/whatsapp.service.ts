@@ -343,12 +343,14 @@ export async function uploadCatalogImageToMeta(relativeUrl: string): Promise<str
   const match = relativeUrl.match(/^\/v1\/media\/catalog\/(products|services)\/([^/?#]+)$/);
   if (!match) return null;
 
-  const cacheKey = `meta_catalog_media:${relativeUrl}`;
-  const cached = await getString(cacheKey);
-  if (cached) return cached;
-
   const filePath = resolveCatalogImagePath(match[1], match[2]);
   if (!filePath) return null;
+
+  // The file's modified time is part of the key: re-uploading the same image
+  // name replaces the file, and Meta must get the new photo, not the cached one.
+  const cacheKey = `meta_catalog_media:${relativeUrl}:${Math.floor(fs.statSync(filePath).mtimeMs)}`;
+  const cached = await getString(cacheKey);
+  if (cached) return cached;
 
   const ext = match[2].split('.').pop()?.toLowerCase();
   const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';

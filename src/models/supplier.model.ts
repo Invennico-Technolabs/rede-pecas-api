@@ -33,6 +33,9 @@ export interface ImportItem {
   volumeLiters?: number;
   specification?: string;
   intervalKm?: number;
+  /** Image-library names (or full URLs), first = main photo. Empty/absent keeps the product's current images. */
+  images?: string[];
+  /** Old single image field (JSON batch import); importInventoryBatch folds it into `images`. */
   imageUrl?: string;
   synonyms: string;
   description: string;
@@ -101,7 +104,7 @@ export async function importProductsBatch(
           `INSERT INTO products (
              reference, name, brand, oem_reference, synonyms, description,
              category, subcategory, service_category, product_type, viscosity, engine_type,
-             volume_liters, specification, interval_km, image_url, active, updated_at
+             volume_liters, specification, interval_km, images, active, updated_at
            )
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, true, NOW())
            ON CONFLICT (reference)
@@ -120,7 +123,7 @@ export async function importProductsBatch(
              volume_liters = EXCLUDED.volume_liters,
              specification = EXCLUDED.specification,
              interval_km = EXCLUDED.interval_km,
-             image_url = COALESCE(EXCLUDED.image_url, products.image_url),
+             images = CASE WHEN cardinality(EXCLUDED.images) > 0 THEN EXCLUDED.images ELSE products.images END,
              active = true,
              updated_at = NOW()
            RETURNING id`,
@@ -140,7 +143,7 @@ export async function importProductsBatch(
             item.volumeLiters ?? null,
             item.specification ?? null,
             item.intervalKm ?? null,
-            item.imageUrl ?? null,
+            item.images ?? [],
           ]
         );
         const productId = productResult.rows[0].id;

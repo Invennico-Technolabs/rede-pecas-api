@@ -14,6 +14,7 @@ import {
   ImportItem,
   RestockNotification
 } from '../models/supplier.model.js';
+import { findMissingImages, parseImageNames, syncLegacyImageUrl } from './catalogImage.service.js';
 import {
   createOrder,
   generateOrderNumber,
@@ -1087,6 +1088,8 @@ export interface InventoryImportResult {
   updated: number;
   restockNotifications: RestockNotification[];
   skipped?: { row: number; reasons: string[] }[];
+  /** Image names listed in the sheet with no uploaded file yet (a warning; the rows still imported). */
+  missingImages: { record: string; name: string }[];
 }
 
 /**
@@ -1097,9 +1100,16 @@ export async function importInventoryBatch(
   items: ImportItem[],
   defaultSupplierId: number | null
 ): Promise<InventoryImportResult> {
+  // The JSON batch may still send the old single imageUrl; treat it as names too.
+  items = items.map((i) => (i.images?.length ? i : { ...i, images: parseImageNames(i.imageUrl) }));
   const result = await importProductsBatch(items, defaultSupplierId);
   await notifyWaitlistedCustomers(result.restockNotifications);
-  return result;
+  await syncLegacyImageUrl('products', { all: true });
+  const missingImages = await findMissingImages(
+    'products',
+    items.map((i) => ({ label: i.reference, images: i.images ?? [] }))
+  );
+  return { ...result, missingImages };
 }
 
 const HEADER_ALIASES: Record<string, string[]> = {
@@ -1127,7 +1137,9 @@ const HEADER_ALIASES: Record<string, string[]> = {
   volumeLiters: ['volume_liters', 'volume liters', 'volume_litros'],
   specification: ['specification', 'especificacao'],
   intervalKm: ['interval_km', 'interval km', 'intervalo_km'],
-  imageUrl: ['image_url', 'image url', 'url_imagem'],
+  // `images`: image-library names (e.g. "oilfilter_1, oilfilter_2"). The old
+  // image_url headers still map here, so older sheets keep importing.
+  images: ['images', 'imagens', 'image_names', 'image_url', 'image url', 'url_imagem'],
   synonyms: ['synonyms', 'sinonimos'],
   description: ['description', 'descricao', 'descrição'],
 };
@@ -1263,7 +1275,7 @@ function validateRow(row: Record<string, any>, rowNumber: number): { item: Impor
       volumeLiters: pickNum('volumeLiters'),
       specification: pickStr('specification'),
       intervalKm: pickInt('intervalKm'),
-      imageUrl: pickStr('imageUrl'),
+      images: parseImageNames(pickStr('images')),
       synonyms: String(synonyms),
       description: String(description),
     },
@@ -1328,7 +1340,7 @@ const TEMPLATE_HEADER_ROW = [
   'Volume Liters',
   'Specification',
   'Interval Km',
-  'Image Url',
+  'Images',
   'Synonyms',
   'Description',
 ];
