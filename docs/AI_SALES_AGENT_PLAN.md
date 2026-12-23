@@ -175,3 +175,19 @@ All proactive admin WhatsApp notifications currently use free-form messages, whi
 3. **`approved` order status clarity:** System prompt explicitly instructs Claude that `status: 'approved'` means **payment is already confirmed** — never ask for payment or arrange a TPA payment visit for an approved order.
 4. **No `ORDER_STATUS_PATTERN` hijacking:** Bypass regex `ORDER_STATUS_PATTERN` when `salesAgent` is active so follow-up questions containing `"order status"` are answered naturally instead of triggering duplicate admin alerts.
 5. **WhatsApp formatting & English `humanize`:** Enforce single-asterisk `*bold*` (never `**double**`), and allow `"Peças"` / `"Rede Peças"` in `humanize.service.ts`'s English-output check.
+
+---
+
+## 11. Remaining Phase 1 Checks (2026-12-23)
+
+- [ ] **Installation service add-on: phone test** (committed 563ba94): single product + service, basket + services, and "Só a peça" / "Part only". Confirm the service price shows in the order total, the proforma PDF, the admin stock-confirmation message and the admin panel order view.
+- [ ] **Meta templates** created and approved in `en`: `admin_stock_confirmation`, `admin_payment_proof_review`, `admin_general_alert`, `admin_password_reset_otp` (§8). The code is already wired, with a free-form fallback.
+- [ ] **`WHATSAPP_BUSINESS_ACCOUNT_ID` / token permission**: Meta rejects the current value, so templates cannot be listed.
+- [ ] **§7 acceptance scenarios** run in Portuguese.
+- [ ] **Client demo.**
+- [ ] **Proforma PDF page break** for orders with 8+ items.
+- [ ] **Agent tool to edit an existing vehicle** (today a customer can only add one, or reject a misread document photo).
+- [ ] **Tighter product search**: "air filter" also returns the cabin filter.
+- [ ] **Admin alerts feed**: the panel doesn't read `GET /v1/admin/alerts` yet (only the WhatsApp pushes reach admins). Decide: build it now, or leave it to Phase 2.
+
+*Out of scope:* the Vendus invoicing integration (Workstream E) was dropped on 2026-12-23. The PDFKit final invoice stays the only implementation.
