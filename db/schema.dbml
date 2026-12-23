@@ -44,7 +44,8 @@ Table products {
   volume_liters numeric(5,2) [note: 'lubricant-only']
   specification text
   interval_km int
-  image_url text
+  image_url text [note: 'legacy, replaced by images; dropped once no code reads it']
+  images "text[]" [not null, default: '{}', note: 'ordered catalog_images names (first = main photo) or https URLs']
   active boolean [default: true]
   created_at timestamptz [default: `NOW()`]
   updated_at timestamptz [default: `NOW()`]
@@ -113,7 +114,8 @@ Table services {
   available_at_home boolean [not null, default: false]
   base_travel_fee numeric(12,2)
   logistics_fee_notes text
-  image_url text
+  image_url text [note: 'legacy, replaced by images; dropped once no code reads it']
+  images "text[]" [not null, default: '{}', note: 'ordered catalog_images names (first = main photo) or https URLs']
   active boolean [default: true]
   created_at timestamptz [default: `NOW()`]
   updated_at timestamptz [default: `NOW()`]
@@ -370,4 +372,20 @@ Table ai_credit_balances {
   set_by int [ref: > admin_users.id]
   created_at timestamptz [not null, default: `NOW()`]
   Note: 'Anthropic prepaid credit typed in by an admin; latest row is current'
+}
+
+Table catalog_images {
+  id serial [pk]
+  kind text [not null, note: "'products' | 'services'"]
+  name text [not null, note: 'normalised file name without extension, e.g. oilfilter_1']
+  file_name text [not null, note: 'file under <STORAGE_DIR>/catalog/<kind>/']
+  mime_type text [not null]
+  created_at timestamptz [default: `NOW()`]
+  updated_at timestamptz [default: `NOW()`, note: 'changes when the same name is re-uploaded']
+
+  indexes {
+    (kind, name) [unique]
+  }
+
+  Note: 'Bulk-uploaded image library; products.images / services.images reference it by name'
 }
