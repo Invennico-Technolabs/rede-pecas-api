@@ -1294,9 +1294,12 @@ async function executeTool(
         offerIds.length === 1
           ? (await getLastOffersById(phone)).get(Number(offerIds[0].slice('select_offer_'.length)))
           : undefined;
-      const media = await resolveMediaTarget(trustedImageUrl(headerOffer, input.header_image_url));
-      // Not again right after the photos were sent (the follow-up question).
-      const morePhotos = media && !state.photosSent ? await morePhotosButton(phone, headerOffer) : undefined;
+      // Right after send_product_photos the follow-up question is plain text:
+      // no image header (the photos were just sent) and no second "Mais fotos".
+      const media = state.photosSent
+        ? null
+        : await resolveMediaTarget(trustedImageUrl(headerOffer, input.header_image_url));
+      const morePhotos = media ? await morePhotosButton(phone, headerOffer) : undefined;
       if (morePhotos && ids.length < 3 && !ids.includes(morePhotos.id)) {
         titles.push(morePhotos.title);
         ids.push(morePhotos.id);
@@ -2001,11 +2004,13 @@ async function executeTool(
       if (!Number.isInteger(offerId) || offerId <= 0) return { ok: false, error: 'offer_id from search_catalog is required.' };
       const cached = (await getLastOffersById(phone)).get(offerId)?.image_urls;
       const urls = cached?.length ? cached : (await getProductById(offerId))?.image_urls ?? [];
-      if (!urls.length) return { ok: false, error: 'This product has no photos. Tell the customer and offer to continue.' };
+      // The first photo is already on the product's card/header, so only the
+      // others are sent — back-to-back, so the customer can swipe through them.
+      const extraUrls = urls.slice(1);
+      if (!extraUrls.length) return { ok: false, error: 'This product has no other photos. Tell the customer and offer to continue.' };
 
-      // Sent back-to-back so WhatsApp groups them and the customer can swipe through.
       let sent = 0;
-      for (const url of urls) {
+      for (const url of extraUrls) {
         const media = await resolveMediaTarget(url);
         if (!media) continue;
         try {
@@ -2022,7 +2027,7 @@ async function executeTool(
         ok: true,
         sent,
         messageAlreadySentToCustomer: true,
-        next: `Now ask once whether they want this product: reply_buttons with id select_offer_${offerId}.`,
+        next: `Now ask once whether they want this product: reply_buttons with id select_offer_${offerId} (no image — the photos were just sent).`,
       };
     }
 
