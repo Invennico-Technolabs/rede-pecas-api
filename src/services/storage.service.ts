@@ -1,13 +1,10 @@
 import fs from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
+import { config } from '../config/config.js';
 import { db } from '../config/db.js';
 import { logger } from '../config/logger.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-const STORAGE_ROOT = path.join(__dirname, '../../storage');
+const STORAGE_ROOT = config.storageDir;
 
 export type DocumentKind = 'vehicle_photo' | 'payment_proof' | 'proforma_pdf' | 'invoice_pdf';
 

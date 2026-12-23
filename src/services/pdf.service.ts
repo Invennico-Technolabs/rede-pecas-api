@@ -1,7 +1,6 @@
 import PDFDocument from 'pdfkit';
 import fs from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import { config } from '../config/config.js';
 import { logger } from '../config/logger.js';
 import { formatPrice } from '../utils/helpers.js';
@@ -9,9 +8,6 @@ import { getMessages, DEFAULT_LOCALE } from '../i18n/messages.js';
 import { sendWhatsAppMessage } from './whatsapp.service.js';
 import { sendReplyButtons } from './reply.service.js';
 import { db } from '../config/db.js';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 /**
  * Formats a Date as a DD/MM/YYYY string for display on generated PDFs.
@@ -74,7 +70,7 @@ export async function generateProformaPDF(
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({ margin: 50, size: 'A4' });
-    const customerDir = path.join(__dirname, '../../storage', phone);
+    const customerDir = path.join(config.storageDir, phone);
     if (!fs.existsSync(customerDir)) {
       fs.mkdirSync(customerDir, { recursive: true });
     }
@@ -331,7 +327,7 @@ export async function generateInvoicePDF(
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({ margin: 50, size: 'A4' });
-    const customerDir = path.join(__dirname, '../../storage', order.customer_phone);
+    const customerDir = path.join(config.storageDir, order.customer_phone);
     if (!fs.existsSync(customerDir)) {
       fs.mkdirSync(customerDir, { recursive: true });
     }
