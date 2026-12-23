@@ -10,9 +10,7 @@ import {
  * name ("oilfilter_1"), and products/services point at them by name through
  * their `images` array (filled from the import sheet's `images` column). A
  * name can be listed before its file exists; it links up once uploaded.
- *
- * Until every reader moves to `images`, the legacy single `image_url` column
- * is kept in step with the first image (syncLegacyImageUrl).
+ * Responses resolve names to URLs in SQL (models/catalogImageSql.ts).
  */
 
 /** Which table and label column each kind's records live in. */
@@ -37,52 +35,16 @@ export interface BulkImageResult {
  * Reads an `images` cell from an import sheet: names separated by "," ";" or
  * new lines, each normalised like an uploaded file name (so "OilFilter_1.jpg"
  * and "oilfilter_1" match). A full http(s) URL is kept as-is. Duplicates and
- * blanks are dropped; order is kept (the first is the main photo).
+ * blanks are dropped; order is kept (the first is the main photo). Also takes
+ * an array of names (the admin edit form's images list).
  */
-export function parseImageNames(raw: string | null | undefined): string[] {
+export function parseImageNames(raw: string | string[] | null | undefined): string[] {
   if (!raw) return [];
-  const names = String(raw)
-    .split(/[,;\n]+/)
+  const names = (Array.isArray(raw) ? raw : String(raw).split(/[,;\n]+/))
     .map((s) => s.trim())
     .map((s) => (/^https?:\/\//i.test(s) ? s : normalizeImageName(s)))
     .filter(Boolean);
   return [...new Set(names)];
-}
-
-/**
- * Points the legacy `image_url` at the first image in `images` that can be
- * shown (an uploaded library file, or a full URL), or NULL when none can yet.
- * Only rows that have `images` are touched. Scope: rows listing any of
- * `names`, one record `id`, or every row. Keeps the bot and older admin
- * builds — which still read image_url — in step. Removed once image_url is
- * dropped.
- */
-export async function syncLegacyImageUrl(
-  kind: CatalogImageKind,
-  where: { names?: string[]; id?: number; all?: true }
-): Promise<void> {
-  const { table } = RECORDS[kind];
-  const filter = where.all ? 'true' : where.id != null ? 't.id = $2' : 't.images && $2::text[]';
-  const params: unknown[] = [kind];
-  if (!where.all) params.push(where.id ?? where.names ?? []);
-  await db.query(
-    `UPDATE ${table} t SET image_url = sub.url, updated_at = NOW()
-       FROM (
-         SELECT t.id, (
-           SELECT CASE WHEN u.n ~* '^https?://' THEN u.n
-                       ELSE '/v1/media/catalog/' || $1 || '/' || ci.file_name END
-             FROM unnest(t.images) WITH ORDINALITY AS u(n, i)
-             LEFT JOIN catalog_images ci ON ci.kind = $1 AND ci.name = u.n
-            WHERE u.n ~* '^https?://' OR ci.name IS NOT NULL
-            ORDER BY u.i
-            LIMIT 1
-         ) AS url
-         FROM ${table} t
-         WHERE t.images <> '{}' AND ${filter}
-       ) sub
-      WHERE t.id = sub.id AND t.image_url IS DISTINCT FROM sub.url`,
-    params
-  );
 }
 
 /**
@@ -141,7 +103,6 @@ export async function addImagesToLibrary(kind: CatalogImageKind, files: Uploaded
     );
     const usedBy = new Map(rows.map((r) => [r.name, r.used_by]));
     for (const s of result.saved) s.usedBy = usedBy.get(s.name) ?? [];
-    await syncLegacyImageUrl(kind, { names });
   }
   result.unusedCount = result.saved.filter((s) => !s.usedBy.length).length;
   return result;
@@ -194,6 +155,5 @@ export async function attachImageToRecord(kind: CatalogImageKind, id: number, fi
       WHERE id = $1 AND NOT ($2 = ANY(images))`,
     [id, name]
   );
-  await syncLegacyImageUrl(kind, { id });
   return true;
 }

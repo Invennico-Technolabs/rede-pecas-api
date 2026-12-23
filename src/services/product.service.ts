@@ -14,7 +14,7 @@ import {
   ImportItem,
   RestockNotification
 } from '../models/supplier.model.js';
-import { findMissingImages, parseImageNames, syncLegacyImageUrl } from './catalogImage.service.js';
+import { findMissingImages, parseImageNames } from './catalogImage.service.js';
 import {
   createOrder,
   generateOrderNumber,
@@ -1104,7 +1104,6 @@ export async function importInventoryBatch(
   items = items.map((i) => (i.images?.length ? i : { ...i, images: parseImageNames(i.imageUrl) }));
   const result = await importProductsBatch(items, defaultSupplierId);
   await notifyWaitlistedCustomers(result.restockNotifications);
-  await syncLegacyImageUrl('products', { all: true });
   const missingImages = await findMissingImages(
     'products',
     items.map((i) => ({ label: i.reference, images: i.images ?? [] }))

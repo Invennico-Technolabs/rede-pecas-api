@@ -1,5 +1,6 @@
 import { db } from '../config/db.js';
 import { logger } from '../config/logger.js';
+import { imageSelectColumns } from './catalogImageSql.js';
 
 // `Product.id` is `product_suppliers.id` (a specific supplier's offer of a
 // part) throughout this app — orders, the waitlist, and search results all
@@ -35,9 +36,14 @@ export interface Product {
   volume_liters?: number | null;
   specification?: string | null;
   interval_km?: number | null;
-  image_url?: string | null;
-  /** All uploaded photos as URLs, first = main photo (see IMAGE_URLS_SQL). */
+  /** Image-library names (or full URLs) in order; first = main photo. Writable via updateProduct. */
+  images?: string[];
+  /** Every listed image with its URL (null while not uploaded). Read-only. */
+  image_list?: { name: string; url: string | null }[];
+  /** URLs of the photos that can be shown, in order. Read-only. */
   image_urls?: string[];
+  /** First shown photo (derived; there is no image_url column any more). Read-only. */
+  image_url?: string | null;
   active?: boolean;
   supplier?: string;
   supplier_id?: number;
@@ -65,18 +71,7 @@ const AND_TSQUERY = `plainto_tsquery('english', unaccent($1))`;
 
 export type SearchMatchMode = 'all' | 'any';
 
-/**
- * The product's photos as URLs, in `images` order: uploaded library files
- * (catalog_images) and full http(s) URLs. Names with no uploaded file yet are
- * left out. Used for the WhatsApp carousel's "Mais fotos" button.
- */
-const IMAGE_URLS_SQL = `ARRAY(
-      SELECT CASE WHEN u.n ~* '^https?://' THEN u.n ELSE '/v1/media/catalog/products/' || ci.file_name END
-        FROM unnest(p.images) WITH ORDINALITY AS u(n, i)
-        LEFT JOIN catalog_images ci ON ci.kind = 'products' AND ci.name = u.n
-       WHERE u.n ~* '^https?://' OR ci.name IS NOT NULL
-       ORDER BY u.i
-    ) AS image_urls`;
+const PRODUCT_IMAGE_COLUMNS = imageSelectColumns('p.images', 'products');
 
 const SEARCH_CANDIDATE_LIMIT = 50;
 
@@ -233,8 +228,7 @@ export async function searchProductsInInventory({
       ps.delivery_time,
       p.service_category,
       p.product_type,
-      p.image_url,
-      ${IMAGE_URLS_SQL},
+      ${PRODUCT_IMAGE_COLUMNS},
       ps.supplier_id,
       s.name AS supplier,
       s.rating AS supplier_rating,
@@ -326,8 +320,7 @@ const ADMIN_PRODUCT_SELECT = `
     p.volume_liters,
     p.specification,
     p.interval_km,
-    p.image_url,
-    ${IMAGE_URLS_SQL},
+    ${PRODUCT_IMAGE_COLUMNS},
     ps.price,
     ps.quantity,
     ps.delivery_time,

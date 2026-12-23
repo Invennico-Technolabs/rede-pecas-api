@@ -1,4 +1,5 @@
 import { db } from '../config/db.js';
+import { imageSelectColumns } from './catalogImageSql.js';
 
 export interface Service {
   id?: number;
@@ -17,6 +18,13 @@ export interface Service {
   available_at_home: boolean;
   base_travel_fee?: number | null;
   logistics_fee_notes?: string | null;
+  /** Image-library names (or full URLs) in order; first = main photo. Writable via updateService. */
+  images?: string[];
+  /** Every listed image with its URL (null while not uploaded). Read-only. */
+  image_list?: { name: string; url: string | null }[];
+  /** URLs of the photos that can be shown, in order. Read-only. */
+  image_urls?: string[];
+  /** First shown photo (derived; there is no image_url column any more). Read-only. */
   image_url?: string | null;
   active?: boolean;
 }
@@ -37,7 +45,8 @@ export interface ImportServiceItem {
   availableAtHome: boolean;
   baseTravelFee?: number;
   logisticsFeeNotes?: string;
-  imageUrl?: string;
+  /** Image-library names from the sheet's images column; empty keeps the service's current images. */
+  images?: string[];
 }
 
 /**
@@ -140,7 +149,7 @@ export async function importServicesBatch(
     for (const [providerId, providerItems] of byProvider) {
       for (const item of providerItems) {
         const result = await client.query(
-          `INSERT INTO services (provider_id, service_name, service_category, service_base_price, service_duration_h, available_at_home, base_travel_fee, logistics_fee_notes, image_url, active, updated_at)
+          `INSERT INTO services (provider_id, service_name, service_category, service_base_price, service_duration_h, available_at_home, base_travel_fee, logistics_fee_notes, images, active, updated_at)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, NOW())
            ON CONFLICT (provider_id, service_name)
            DO UPDATE SET
@@ -150,7 +159,7 @@ export async function importServicesBatch(
              available_at_home = EXCLUDED.available_at_home,
              base_travel_fee = EXCLUDED.base_travel_fee,
              logistics_fee_notes = EXCLUDED.logistics_fee_notes,
-             image_url = COALESCE(EXCLUDED.image_url, services.image_url),
+             images = CASE WHEN cardinality(EXCLUDED.images) > 0 THEN EXCLUDED.images ELSE services.images END,
              active = true,
              updated_at = NOW()
            RETURNING (xmax = 0) AS was_inserted`,
@@ -163,7 +172,7 @@ export async function importServicesBatch(
             item.availableAtHome,
             item.baseTravelFee ?? null,
             item.logisticsFeeNotes ?? null,
-            item.imageUrl ?? null,
+            item.images ?? [],
           ]
         );
 
@@ -193,7 +202,7 @@ const SERVICE_SELECT = `
     sv.available_at_home,
     sv.base_travel_fee,
     sv.logistics_fee_notes,
-    sv.image_url,
+    ${imageSelectColumns('sv.images', 'services')},
     sv.active,
     sp.name AS provider_name,
     sp.address AS provider_address,

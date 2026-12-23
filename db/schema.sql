@@ -119,7 +119,6 @@ CREATE TABLE IF NOT EXISTS products (
 
   specification    TEXT,
   interval_km      INT,
-  image_url        TEXT,
 
   -- Control
   active           BOOLEAN DEFAULT true,
@@ -246,7 +245,6 @@ ALTER TABLE products ADD COLUMN IF NOT EXISTS engine_type TEXT;
 ALTER TABLE products ADD COLUMN IF NOT EXISTS volume_liters NUMERIC(5,2);
 ALTER TABLE products ADD COLUMN IF NOT EXISTS specification TEXT;
 ALTER TABLE products ADD COLUMN IF NOT EXISTS interval_km INT;
-ALTER TABLE products ADD COLUMN IF NOT EXISTS image_url TEXT;
 
 -- Backfill placeholders for rows inserted before this migration (the CSV
 -- importer always supplies real values for these — this only covers
@@ -422,7 +420,6 @@ CREATE TABLE IF NOT EXISTS services (
   available_at_home     BOOLEAN NOT NULL DEFAULT false,
   base_travel_fee       NUMERIC(12,2),
   logistics_fee_notes   TEXT,
-  image_url             TEXT,
   active                BOOLEAN DEFAULT true,
   created_at            TIMESTAMPTZ DEFAULT NOW(),
   updated_at            TIMESTAMPTZ DEFAULT NOW(),
@@ -430,7 +427,6 @@ CREATE TABLE IF NOT EXISTS services (
   UNIQUE (provider_id, service_name)
 );
 
-ALTER TABLE services ADD COLUMN IF NOT EXISTS image_url TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_services_provider ON services (provider_id);
 CREATE INDEX IF NOT EXISTS idx_services_category ON services (service_category);
@@ -465,7 +461,7 @@ ALTER TABLE services ADD COLUMN IF NOT EXISTS images TEXT[] NOT NULL DEFAULT '{}
 
 -- One-time copy of the old single image_url into the library + images.
 -- Only touches rows whose images is still empty, so it is a no-op on re-run.
--- (image_url itself is dropped in a later step, once no code reads it.)
+-- Then image_url is dropped: responses derive it from images.
 DO $$
 DECLARE
   k TEXT;
@@ -505,6 +501,9 @@ BEGIN
     END IF;
   END LOOP;
 END $$;
+
+ALTER TABLE products DROP COLUMN IF EXISTS image_url;
+ALTER TABLE services DROP COLUMN IF EXISTS image_url;
 
 -- ============================================================
 -- ORDERS

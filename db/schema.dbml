@@ -44,7 +44,6 @@ Table products {
   volume_liters numeric(5,2) [note: 'lubricant-only']
   specification text
   interval_km int
-  image_url text [note: 'legacy, replaced by images; dropped once no code reads it']
   images "text[]" [not null, default: '{}', note: 'ordered catalog_images names (first = main photo) or https URLs']
   active boolean [default: true]
   created_at timestamptz [default: `NOW()`]
@@ -114,7 +113,6 @@ Table services {
   available_at_home boolean [not null, default: false]
   base_travel_fee numeric(12,2)
   logistics_fee_notes text
-  image_url text [note: 'legacy, replaced by images; dropped once no code reads it']
   images "text[]" [not null, default: '{}', note: 'ordered catalog_images names (first = main photo) or https URLs']
   active boolean [default: true]
   created_at timestamptz [default: `NOW()`]

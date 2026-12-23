@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import { catchAsync } from '../utils/catchAsync.js';
 import { ApiError } from '../utils/ApiError.js';
 import * as serviceService from '../services/service.service.js';
-import { addImagesToLibrary, attachImageToRecord, toBulkResponseData } from '../services/catalogImage.service.js';
+import { addImagesToLibrary, attachImageToRecord, parseImageNames, toBulkResponseData } from '../services/catalogImage.service.js';
 import {
   getAllServices,
   getServiceById,
@@ -65,7 +65,7 @@ export const updateServiceHandler = catchAsync(async (req: Request, res: Respons
     available_at_home,
     base_travel_fee,
     logistics_fee_notes,
-    image_url,
+    images,
     active,
     providerName,
     providerAddress,
@@ -80,7 +80,7 @@ export const updateServiceHandler = catchAsync(async (req: Request, res: Respons
   if (available_at_home !== undefined) fields.available_at_home = available_at_home;
   if (base_travel_fee !== undefined) fields.base_travel_fee = base_travel_fee;
   if (logistics_fee_notes !== undefined) fields.logistics_fee_notes = logistics_fee_notes;
-  if (image_url !== undefined) fields.image_url = image_url;
+  if (images !== undefined) fields.images = parseImageNames(images);
   if (active !== undefined) fields.active = active;
 
   if (

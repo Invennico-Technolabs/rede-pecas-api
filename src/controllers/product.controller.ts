@@ -4,7 +4,7 @@ import { ApiError } from '../utils/ApiError.js';
 import * as productService from '../services/product.service.js';
 import { getAllProducts, getProductByIdAnyStatus, updateProduct, hardDeleteProduct, Product } from '../models/product.model.js';
 import { resolveSupplierForProductEdit } from '../models/supplier.model.js';
-import { addImagesToLibrary, attachImageToRecord, toBulkResponseData } from '../services/catalogImage.service.js';
+import { addImagesToLibrary, attachImageToRecord, parseImageNames, toBulkResponseData } from '../services/catalogImage.service.js';
 
 /**
  * Backs the admin product-list endpoint — returns every product row (any
@@ -73,7 +73,7 @@ export const updateProductHandler = catchAsync(async (req: Request, res: Respons
     volume_liters,
     specification,
     interval_km,
-    image_url,
+    images,
     synonyms,
     description,
     supplierName,
@@ -108,7 +108,7 @@ export const updateProductHandler = catchAsync(async (req: Request, res: Respons
   if (volume_liters !== undefined) fields.volume_liters = volume_liters;
   if (specification !== undefined) fields.specification = specification;
   if (interval_km !== undefined) fields.interval_km = interval_km;
-  if (image_url !== undefined) fields.image_url = image_url;
+  if (images !== undefined) fields.images = parseImageNames(images);
   if (synonyms !== undefined) fields.synonyms = synonyms;
   if (description !== undefined) fields.description = description;
 
