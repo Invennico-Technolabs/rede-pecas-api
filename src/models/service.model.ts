@@ -253,12 +253,31 @@ export async function hardDeleteService(id: number): Promise<HardDeleteResult> {
 }
 
 /**
- * Returns active `services` rows in the given category, cheapest first, joined
- * with provider details — used to offer a related service for a matched product.
+ * True when a service covers a product category. A service's
+ * service_category may list several categories separated by "|"
+ * (e.g. "Engine Oil|Filtration" for an oil-and-filter change), so it
+ * matches if any one of them equals the product's, case-insensitively.
+ */
+export function serviceCoversCategory(serviceCategory: string, productCategory: string): boolean {
+  const wanted = productCategory.trim().toLowerCase();
+  if (!wanted) return false;
+  return serviceCategory.split('|').some((c) => c.trim().toLowerCase() === wanted);
+}
+
+/**
+ * Returns active `services` rows covering the given product category (see
+ * serviceCoversCategory), cheapest first, joined with provider details —
+ * used to offer a related service for a matched product.
  */
 export async function getMatchingServicesByCategory(serviceCategory: string): Promise<Service[]> {
   const { rows } = await db.query(
-    `${SERVICE_SELECT} WHERE sv.active = true AND sv.service_category = $1 ORDER BY sv.service_base_price ASC`,
+    `${SERVICE_SELECT}
+     WHERE sv.active = true
+       AND EXISTS (
+         SELECT 1 FROM unnest(string_to_array(sv.service_category, '|')) AS c
+         WHERE lower(trim(c)) = lower(trim($1))
+       )
+     ORDER BY sv.service_base_price ASC`,
     [serviceCategory]
   );
   return rows;

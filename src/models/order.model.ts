@@ -84,28 +84,36 @@ const ITEMS_PART_CASE_SQL = `
 const ITEMS_REFERENCE_CASE_SQL = `CASE WHEN o.items IS NOT NULL THEN (o.items->0->>'reference') ELSE p.reference END AS reference`;
 const ITEMS_SUPPLIER_CASE_SQL = `CASE WHEN o.items IS NOT NULL THEN (o.items->0->>'supplierName') ELSE s.name END AS supplier`;
 
+/** A service the customer accepted for an order line, snapshotted at order time. */
+export interface OrderServiceSnapshot {
+  name: string;
+  price: number;
+}
+
 /**
  * Inserts a new `orders` row for a customer/product pair with status
  * `awaiting_payment`, quantity fixed at 1, the unit price snapshotted from
- * the product, and the customer's search phrase (for a later alternatives search).
+ * the product, the customer's search phrase (for a later alternatives
+ * search) and, optionally, an accepted service's name and price.
  */
 export async function createOrder(
   orderNumber: string,
   phone: string,
   item: Product,
   partType: string | null = null,
-  searchQuery: string | null = null
+  searchQuery: string | null = null,
+  service: OrderServiceSnapshot | null = null
 ): Promise<void> {
   await db.query(
-    `INSERT INTO orders (number, customer_phone, product_id, supplier_id, quantity, unit_price, part_type, search_query, status, created_at)
-     VALUES ($1, $2, $3, $4, 1, $5, $6, $7, 'awaiting_payment', NOW())`,
-    [orderNumber, phone, item.id, item.supplier_id, item.price, partType, searchQuery]
+    `INSERT INTO orders (number, customer_phone, product_id, supplier_id, quantity, unit_price, part_type, search_query, service_name, service_price, status, created_at)
+     VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9, 'awaiting_payment', NOW())`,
+    [orderNumber, phone, item.id, item.supplier_id, item.price, partType, searchQuery, service?.name ?? null, service?.price ?? null]
   );
 }
 
 export interface MultiItemDraft {
   product: Product;
-  service: { name: string; price: number } | null;
+  service: OrderServiceSnapshot | null;
   query?: string;
 }
 
