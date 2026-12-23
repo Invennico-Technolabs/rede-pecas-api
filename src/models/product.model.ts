@@ -80,6 +80,25 @@ const IMAGE_URLS_SQL = `ARRAY(
 
 const SEARCH_CANDIDATE_LIMIT = 50;
 
+/**
+ * True when our own catalog lists this make + model in a product's vehicle
+ * fit. Fit values can hold several names split by "/" ("Hyundai/Kia",
+ * "QQ/Face"); any one matching counts, case-insensitively. Used to skip the
+ * AI plausibility check for vehicles we sell parts for (it once rejected
+ * "Chery Face", which the catalog lists).
+ */
+export async function isCatalogVehicle(make: string, model: string): Promise<boolean> {
+  if (!make.trim() || !model.trim()) return false;
+  const { rowCount } = await db.query(
+    `SELECT 1 FROM product_vehicles pv
+      WHERE EXISTS (SELECT 1 FROM unnest(string_to_array(lower(pv.vehicle_make), '/')) mk WHERE trim(mk) = lower(trim($1)))
+        AND EXISTS (SELECT 1 FROM unnest(string_to_array(lower(COALESCE(pv.vehicle_model, '')), '/')) md WHERE trim(md) = lower(trim($2)))
+      LIMIT 1`,
+    [make, model]
+  );
+  return !!rowCount;
+}
+
 // Aggregates every compatible-vehicle fit of product `p` into `vf.fits`, for
 // the in-app anyFitMatches check — shared by the in-stock and out-of-stock
 // (waitlist) searches so both apply the same vehicle compatibility rule.

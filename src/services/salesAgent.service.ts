@@ -10,6 +10,7 @@ import {
   getProductById,
   searchProductsInInventory,
   type Product,
+  isCatalogVehicle,
 } from '../models/product.model.js';
 import {
   getMatchingServicesByCategory,
@@ -127,6 +128,7 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
    - When the customer taps a product button/list row you receive "[SELECTED_OFFER_ID: <id>] <name>". If a basket is active, the system has ALREADY recorded that pick and adds a [SYSTEM NOTE] with the result: do NOT call basket_select_item for it — follow the note (continue with nextPart, or call create_order when readyToOrder is true). Without a basket, it is a single-product pick: call create_order. In both cases, if a [SYSTEM NOTE] lists installation services, follow rule 6a before create_order.
    - If the customer names a part to drop ("skip the air filter", "only these 2"), call basket_skip_item for each part to drop, then create_order once readyToOrder is true.
    - Inside a basket, join_waitlist and submit_supplier_inquiry remove that part from the basket by themselves (their result shows the updated basket).
+   - ALWAYS pass vehicle_make, vehicle_model and vehicle_year to search_catalog for the vehicle the part is for (one from LIVE_STATE_SNAPSHOT vehicles, or the one just saved), so only parts that fit it are shown. If the customer has several vehicles and it is unclear which, ask first. If save_vehicle_manual failed, do NOT search: resolve the vehicle first. Only universal items (engine oil, grease, tools) may be searched without a vehicle.
    - Presenting search results:
      * Every product button/row id MUST be "select_offer_<offer_id>" (e.g. select_offer_577) — any other id breaks the selection.
      * ALWAYS use the actual *product name* (name) as the row/button title — NEVER "Select", "Order", or the supplier name.
@@ -639,6 +641,8 @@ const UNIVERSAL_TOOLS = new Set([
   'reply_carousel',
   'reply_location_request',
   'get_order_status',
+  // Only shows photos of a product already offered — safe in any state.
+  'send_product_photos',
 ]);
 
 /**
@@ -659,14 +663,12 @@ const STATE_ALLOWED_TOOLS: Record<ConversationState, Set<string>> = {
     'save_vehicle_manual',
     'search_catalog',
     'search_services',
-    'send_product_photos',
     'start_basket',
     'join_waitlist',
     'submit_supplier_inquiry',
   ]),
   SELECTING: new Set([
     'search_catalog',
-    'send_product_photos',
     'search_services',
     'start_basket',
     'basket_select_item',
@@ -1220,6 +1222,8 @@ async function executeTool(
     orderCreated: boolean;
     searchJustRan: boolean;
     searchedThisTurn: boolean;
+    /** send_product_photos ran this turn (no second "Mais fotos" on the follow-up). */
+    photosSent?: boolean;
     turnOffers: Array<{
       offer_id: number;
       name: string;
@@ -1291,7 +1295,8 @@ async function executeTool(
           ? (await getLastOffersById(phone)).get(Number(offerIds[0].slice('select_offer_'.length)))
           : undefined;
       const media = await resolveMediaTarget(trustedImageUrl(headerOffer, input.header_image_url));
-      const morePhotos = media ? await morePhotosButton(phone, headerOffer) : undefined;
+      // Not again right after the photos were sent (the follow-up question).
+      const morePhotos = media && !state.photosSent ? await morePhotosButton(phone, headerOffer) : undefined;
       if (morePhotos && ids.length < 3 && !ids.includes(morePhotos.id)) {
         titles.push(morePhotos.title);
         ids.push(morePhotos.id);
@@ -1577,12 +1582,18 @@ async function executeTool(
       if (engineNumber && !validationService.isPlausibleEngineNumber(engineNumber)) {
         return { ok: false, error: `Invalid engine number format: ${engineNumber}` };
       }
-      const [makeCheck, modelCheck] = await Promise.all([
-        validationService.validateFreeText('vehicleMake', make),
-        validationService.validateFreeText('vehicleModel', model, make),
-      ]);
-      if (!makeCheck.valid) return { ok: false, error: makeCheck.reason || 'Invalid vehicle make.' };
-      if (!modelCheck.valid) return { ok: false, error: modelCheck.reason || 'Invalid vehicle model.' };
+      // A vehicle our catalog sells parts for is valid by definition; only
+      // unknown ones go through the AI plausibility check.
+      const [makeCheck, modelCheck] = (await isCatalogVehicle(make, model))
+        ? [{ valid: true }, { valid: true }]
+        : await Promise.all([
+            validationService.validateFreeText('vehicleMake', make),
+            validationService.validateFreeText('vehicleModel', model, make),
+          ]);
+      const notSaved =
+        ' The vehicle was NOT saved: tell the customer, ask them to confirm or correct it, and do NOT search parts until a vehicle is saved.';
+      if (!makeCheck.valid) return { ok: false, error: (makeCheck.reason || 'Invalid vehicle make.') + notSaved };
+      if (!modelCheck.valid) return { ok: false, error: (modelCheck.reason || 'Invalid vehicle model.') + notSaved };
 
       // Same car already on file (e.g. the model called this twice): keep the one row.
       const same = (x: unknown, y: string) => String(x ?? '').trim().toLowerCase() === y.toLowerCase();
@@ -2006,6 +2017,7 @@ async function executeTool(
       }
       if (!sent) return { ok: false, error: 'The photos could not be sent. Apologise briefly and continue.' };
       state.replySent = true;
+      state.photosSent = true;
       return {
         ok: true,
         sent,
