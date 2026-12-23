@@ -135,7 +135,7 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
      * Images are attached by the system from our catalogue: pass the image_url exactly as search_catalog returned it, NEVER a placeholder or invented URL.
      * If 2+ results have a non-empty image_url, use reply_carousel (which automatically falls back to reply_list using the card's title field = product name).
      * If 1 result has a non-empty image_url for the current requested product, use reply_buttons with header_image_url and button title = short product name or "Order".
-     * Products with photo_count > 1 get a "📷 Mais fotos" button on their card/image header automatically (do NOT add it yourself). On "[tap_id: more_photos_<id>]", or when the customer asks to see more photos of a product, call send_product_photos with that offer_id, then ask ONCE with reply_buttons whether they want it (id select_offer_<id>). Never describe photos you have not sent.
+     * Products with photo_count > 1 get a "📷 Mais fotos" button on their card/image header automatically (do NOT add it yourself). On "[tap_id: more_photos_<id>]" the system has already sent the photos (see its [SYSTEM NOTE]): just ask ONCE with reply_buttons whether they want it (id select_offer_<id>). When the customer types a request to see more photos of a product, call send_product_photos with that offer_id, then ask the same way. Never describe photos you have not sent.
      * Otherwise, use reply_list (up to 3 results for the current requested product, showing product name as title, and SKU + price AOA + delivery time in description).
 5. Out of Stock / Not Found (BEFORE an order exists):
    - If search_catalog finds nothing in the chosen part_type, offer via reply_buttons: "Switch part type" (then re-ask part type via reply_list) and either "Join waitlist" (only if outOfStockMatch exists — call join_waitlist on confirmation) or "Check with suppliers" (when nothing matched at all — call submit_supplier_inquiry on confirmation).
@@ -145,6 +145,7 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
    - Multi-product: keep track of the selected offer_id(s) as the customer picks one by one; once all requested products are resolved, call create_order ONCE with ALL selected offer_id(s) together.
    - NEVER ask for Individual/Company, NIF, Address, or Payment Method BEFORE create_order + admin stock confirmation! Those are collected automatically after the admin confirms stock.
    - When create_order returns messageAlreadySentToCustomer: true, do NOT send a duplicate "order created / checking stock" message.
+   - An older unpaid order does NOT block a new purchase: search, let them choose, and call create_order for the new items as usual (the old order stays open and can still be paid). Never say an order is created or being created unless create_order succeeded on this turn.
 6a. Installation Services (optional add-on, offered ONCE per order):
    - When a [SYSTEM NOTE] lists services for the chosen part(s) (or the part's search result showed services_available > 0 — then call search_services with its service_category first), ask ONE question before create_order, with the service name and price in AOA:
      * One part: reply_buttons with up to 2 services, id "add_service_<service_id>_offer_<offer_id>", plus id "no_service_offer_<offer_id>" (title "Só a peça" / "Part only").
@@ -677,6 +678,10 @@ const STATE_ALLOWED_TOOLS: Record<ConversationState, Set<string>> = {
     'create_order',
     'join_waitlist',
     'submit_supplier_inquiry',
+    // An older order may still be unpaid; these check the order's status themselves.
+    'save_customer_profile',
+    'send_proforma_and_payment_options',
+    'select_payment_method',
   ]),
   AWAITING_STOCK: new Set([]),
   UNAVAILABLE: new Set([
@@ -689,6 +694,15 @@ const STATE_ALLOWED_TOOLS: Record<ConversationState, Set<string>> = {
     'save_customer_profile',
     'send_proforma_and_payment_options',
     'select_payment_method',
+    // A new purchase may start while this order is unpaid; after the search
+    // the state becomes SELECTING, where create_order is offered.
+    'identify_vehicle_by_vin',
+    'save_vehicle_manual',
+    'search_catalog',
+    'search_services',
+    'start_basket',
+    'join_waitlist',
+    'submit_supplier_inquiry',
   ]),
   VERIFYING: new Set([]),
   CONFIRMED: new Set([
@@ -836,6 +850,10 @@ function hasFreshOffers(
   return (offersSavedAt ?? 0) > new Date(latestOrderCreatedAt).getTime();
 }
 
+function hasActiveBasket(basket: PendingBasket | null): boolean {
+  return !!basket && (basket.remaining_parts.length > 0 || basket.selected_items.length > 0);
+}
+
 function deriveConversationState(params: {
   customer: { registration_status?: string | null } | null;
   vehicleCount: number;
@@ -864,6 +882,11 @@ function deriveConversationState(params: {
       case 'awaiting_payment_method':
       case 'awaiting_bank_subtype':
       case 'awaiting_payment_proof':
+        // An unpaid order doesn't block a new purchase (decided 2026-12-23):
+        // once the customer has searched again (offers newer than the latest
+        // order) or has a basket going, they are choosing a new order. The
+        // old order stays open and can still be paid.
+        if (params.hasRecentOffers || hasActiveBasket(params.pendingBasket)) return 'SELECTING';
         return 'AWAITING_PAYMENT';
       case 'awaiting_proof_verification':
       case 'payment_proof_received':
@@ -874,10 +897,7 @@ function deriveConversationState(params: {
     }
   }
 
-  if (
-    params.pendingBasket &&
-    (params.pendingBasket.remaining_parts.length > 0 || params.pendingBasket.selected_items.length > 0)
-  ) {
+  if (hasActiveBasket(params.pendingBasket)) {
     return 'SELECTING';
   }
 
@@ -1021,8 +1041,47 @@ function trustedImageUrl(offer: LastOffer | undefined, modelUrl: unknown): strin
 }
 
 /**
+ * Text claiming an order exists or is being made. Only allowed on the turn
+ * create_order succeeded (Claude once said "your order is being created" when
+ * create_order wasn't even among its tools).
+ */
+const FAKE_ORDER_CLAIM =
+  /\b(creating your order|confirming stock|order (is being|has been|was) (created|placed)|order is created|a criar o (teu|seu) pedido|pedido (está a ser|foi) (criado|registado))\b/i;
+
+/**
+ * Sends photos 2…n of one product (photo 1 is already on its card/header),
+ * back-to-back so WhatsApp groups them for swiping. Used by the
+ * "📷 Mais fotos" tap (in code, before Claude) and the send_product_photos tool.
+ */
+async function sendExtraProductPhotos(
+  phone: string,
+  offerId: number
+): Promise<{ ok: true; sent: number } | { ok: false; error: string }> {
+  const cached = (await getLastOffersById(phone)).get(offerId)?.image_urls;
+  const urls = cached?.length ? cached : (await getProductById(offerId))?.image_urls ?? [];
+  const extraUrls = urls.slice(1);
+  if (!extraUrls.length) return { ok: false, error: 'This product has no other photos. Tell the customer and offer to continue.' };
+
+  let sent = 0;
+  for (const url of extraUrls) {
+    const media = await resolveMediaTarget(url);
+    if (!media) continue;
+    try {
+      await sendWhatsAppImage(phone, media, '');
+      sent++;
+    } catch (err: any) {
+      logger.warn(`[PHOTOS] Could not send ${url} to ${phone}: ${err.message}`);
+    }
+  }
+  logger.info(`[PHOTOS] ${phone} offer ${offerId}: sent ${sent}/${extraUrls.length} extra photo(s)`);
+  if (!sent) return { ok: false, error: 'The photos could not be sent. Apologise briefly and continue.' };
+  return { ok: true, sent };
+}
+
+/**
  * The "📷 Mais fotos" quick-reply for a product with 2+ photos, or undefined.
- * Its tap reaches Claude as [tap_id: more_photos_<offer_id>] → send_product_photos.
+ * Its tap is handled by code before Claude runs (sendExtraProductPhotos); a
+ * typed request for photos still reaches Claude → send_product_photos.
  */
 async function morePhotosButton(phone: string, offer: LastOffer | undefined): Promise<{ id: string; title: string } | undefined> {
   if (!offer || (offer.image_urls?.length ?? 0) < 2) return undefined;
@@ -1260,7 +1319,7 @@ async function executeTool(
           error: 'NEVER send a numbered plain-text menu for vehicles or part types! Call reply_list or reply_buttons instead.',
         };
       }
-      if (!state.orderCreated && /\b(creating your order|confirming stock|order has been created|a criar o teu pedido)\b/i.test(body)) {
+      if (!state.orderCreated && FAKE_ORDER_CLAIM.test(body)) {
         return {
           ok: false,
           error: 'You MUST call create_order FIRST before telling the customer an order is being created!',
@@ -2002,30 +2061,12 @@ async function executeTool(
     case 'send_product_photos': {
       const offerId = Number(String(input.offer_id ?? '').replace(/\D/g, ''));
       if (!Number.isInteger(offerId) || offerId <= 0) return { ok: false, error: 'offer_id from search_catalog is required.' };
-      const cached = (await getLastOffersById(phone)).get(offerId)?.image_urls;
-      const urls = cached?.length ? cached : (await getProductById(offerId))?.image_urls ?? [];
-      // The first photo is already on the product's card/header, so only the
-      // others are sent — back-to-back, so the customer can swipe through them.
-      const extraUrls = urls.slice(1);
-      if (!extraUrls.length) return { ok: false, error: 'This product has no other photos. Tell the customer and offer to continue.' };
-
-      let sent = 0;
-      for (const url of extraUrls) {
-        const media = await resolveMediaTarget(url);
-        if (!media) continue;
-        try {
-          await sendWhatsAppImage(phone, media, '');
-          sent++;
-        } catch (err: any) {
-          logger.warn(`[PHOTOS] Could not send ${url} to ${phone}: ${err.message}`);
-        }
-      }
-      if (!sent) return { ok: false, error: 'The photos could not be sent. Apologise briefly and continue.' };
+      const result = await sendExtraProductPhotos(phone, offerId);
+      if (!result.ok) return result;
       state.replySent = true;
       state.photosSent = true;
       return {
-        ok: true,
-        sent,
+        ...result,
         messageAlreadySentToCustomer: true,
         next: `Now ask once whether they want this product: reply_buttons with id select_offer_${offerId} (no image — the photos were just sent).`,
       };
@@ -2125,6 +2166,20 @@ export async function handleInboundWithSalesAgent(
       if (serviceNote) userContent += serviceNote;
     }
 
+    // A "📷 Mais fotos" tap is unambiguous too: code sends the extra photos
+    // itself (Claude sometimes skipped send_product_photos and just re-asked,
+    // re-showing the main photo) and Claude only writes the follow-up question.
+    let photosSentByCode = false;
+    const photosTap = userContent.match(/\[tap_id: more_photos_(\d+)\]/);
+    if (photosTap) {
+      const offerId = Number(photosTap[1]);
+      const result = await sendExtraProductPhotos(phone, offerId);
+      photosSentByCode = result.ok;
+      userContent += result.ok
+        ? `\n[SYSTEM NOTE — not from the customer: the system has ALREADY sent ${result.sent} extra photo(s) of offer ${offerId}. Do NOT call send_product_photos. Ask once, with reply_buttons (id select_offer_${offerId}), whether they want this product.]`
+        : `\n[SYSTEM NOTE — not from the customer: no extra photos could be sent for offer ${offerId} (${'error' in result ? result.error : 'unknown'}). Do NOT call send_product_photos.]`;
+    }
+
     const [context, historyRows] = await Promise.all([
       buildStateContext(phone),
       getRecentMessagesByPhone(phone, 45),
@@ -2159,6 +2214,7 @@ export async function handleInboundWithSalesAgent(
       orderCreated: false,
       searchJustRan: false,
       searchedThisTurn: false,
+      photosSent: photosSentByCode,
       turnOffers: [] as Array<{
         offer_id: number;
         name: string;
