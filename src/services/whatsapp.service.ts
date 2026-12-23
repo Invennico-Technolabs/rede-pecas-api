@@ -119,7 +119,13 @@ export async function sendWhatsAppLocationRequest(phone: string, body: string): 
  * customer just sent — Meta lets the same id be re-sent, no re-upload), with
  * a caption truncated to WhatsApp's 1024-character limit.
  */
-export async function sendWhatsAppImage(phone: string, mediaId: string, caption: string): Promise<any> {
+export async function sendWhatsAppImage(
+  phone: string,
+  media: string | { id?: string; link?: string },
+  caption: string
+): Promise<any> {
+  // A string is a Meta media id; an object may carry a public https link instead.
+  const target = typeof media === 'string' ? { id: media } : media.id ? { id: media.id } : { link: media.link };
   logger.debug(`[TEST-CAPTURE] image -> ${phone}: ${caption}`);
   await appendChatMessage(phone, 'out', `[image] ${caption}`);
   try {
@@ -133,7 +139,7 @@ export async function sendWhatsAppImage(phone: string, mediaId: string, caption:
         messaging_product: "whatsapp",
         to: phone,
         type: "image",
-        image: { id: mediaId, caption: clampBody(caption, 'Image caption') },
+        image: { ...target, ...(caption ? { caption: clampBody(caption, 'Image caption') } : {}) },
       }),
     });
 
@@ -332,6 +338,8 @@ export interface WhatsAppCarouselCard {
   bodyText: string;
   buttonId: string;
   buttonTitle: string;
+  /** Optional second quick-reply on the card (e.g. "📷 Mais fotos"). */
+  extraButton?: { id: string; title: string };
 }
 
 /**
@@ -412,14 +420,12 @@ export async function sendWhatsAppCarousel(
           body: { text: clampBody(card.bodyText, `Carousel card ${index + 1}`) },
           action: {
             buttons: [
-              {
-                type: 'quick_reply',
-                quick_reply: {
-                  id: card.buttonId,
-                  title: clampLabel(card.buttonTitle, BUTTON_TITLE_LIMIT, 'Carousel button'),
-                },
-              },
-            ],
+              { id: card.buttonId, title: card.buttonTitle },
+              ...(card.extraButton ? [card.extraButton] : []),
+            ].map((b) => ({
+              type: 'quick_reply',
+              quick_reply: { id: b.id, title: clampLabel(b.title, BUTTON_TITLE_LIMIT, 'Carousel button') },
+            })),
           },
         })),
       },

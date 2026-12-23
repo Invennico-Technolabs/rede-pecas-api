@@ -36,6 +36,8 @@ export interface Product {
   specification?: string | null;
   interval_km?: number | null;
   image_url?: string | null;
+  /** All uploaded photos as URLs, first = main photo (see IMAGE_URLS_SQL). */
+  image_urls?: string[];
   active?: boolean;
   supplier?: string;
   supplier_id?: number;
@@ -62,6 +64,19 @@ const OR_TSQUERY = `to_tsquery('english', array_to_string(tsvector_to_array(to_t
 const AND_TSQUERY = `plainto_tsquery('english', unaccent($1))`;
 
 export type SearchMatchMode = 'all' | 'any';
+
+/**
+ * The product's photos as URLs, in `images` order: uploaded library files
+ * (catalog_images) and full http(s) URLs. Names with no uploaded file yet are
+ * left out. Used for the WhatsApp carousel's "Mais fotos" button.
+ */
+const IMAGE_URLS_SQL = `ARRAY(
+      SELECT CASE WHEN u.n ~* '^https?://' THEN u.n ELSE '/v1/media/catalog/products/' || ci.file_name END
+        FROM unnest(p.images) WITH ORDINALITY AS u(n, i)
+        LEFT JOIN catalog_images ci ON ci.kind = 'products' AND ci.name = u.n
+       WHERE u.n ~* '^https?://' OR ci.name IS NOT NULL
+       ORDER BY u.i
+    ) AS image_urls`;
 
 const SEARCH_CANDIDATE_LIMIT = 50;
 
@@ -200,6 +215,7 @@ export async function searchProductsInInventory({
       p.service_category,
       p.product_type,
       p.image_url,
+      ${IMAGE_URLS_SQL},
       ps.supplier_id,
       s.name AS supplier,
       s.rating AS supplier_rating,
@@ -292,6 +308,7 @@ const ADMIN_PRODUCT_SELECT = `
     p.specification,
     p.interval_km,
     p.image_url,
+    ${IMAGE_URLS_SQL},
     ps.price,
     ps.quantity,
     ps.delivery_time,

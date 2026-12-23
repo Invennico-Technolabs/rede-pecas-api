@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import sharp from 'sharp';
 import { config } from '../config/config.js';
 import { db } from '../config/db.js';
 import { logger } from '../config/logger.js';
@@ -148,7 +149,8 @@ export interface LibraryImage {
  * Saves an image into the catalog image library under its own name
  * (`<name>.<ext>` in `<STORAGE_DIR>/catalog/<kind>/`) and records it in
  * `catalog_images`. Uploading a name that already exists replaces its file —
- * that is how a photo is changed. Throws UNSUPPORTED_IMAGE_FORMAT for
+ * that is how a photo is changed. WebP is converted to JPEG, because WhatsApp
+ * image messages accept only JPEG and PNG. Throws UNSUPPORTED_IMAGE_FORMAT for
  * anything but JPEG/PNG/WebP and INVALID_IMAGE_NAME for a name with no
  * usable characters.
  */
@@ -157,9 +159,13 @@ export async function saveLibraryImage(
   name: string,
   buffer: Buffer
 ): Promise<LibraryImage> {
-  const ext = detectCatalogImageExt(buffer);
+  let ext = detectCatalogImageExt(buffer);
   if (!ext) throw new Error('UNSUPPORTED_IMAGE_FORMAT');
   if (!name) throw new Error('INVALID_IMAGE_NAME');
+  if (ext === 'webp') {
+    buffer = await sharp(buffer).flatten({ background: '#ffffff' }).jpeg({ quality: 85 }).toBuffer();
+    ext = 'jpg';
+  }
 
   const dir = path.join(CATALOG_STORAGE_ROOT, kind);
   fs.mkdirSync(dir, { recursive: true });

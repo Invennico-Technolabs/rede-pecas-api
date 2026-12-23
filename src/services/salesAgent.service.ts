@@ -133,6 +133,7 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
      * Images are attached by the system from our catalogue: pass the image_url exactly as search_catalog returned it, NEVER a placeholder or invented URL.
      * If 2+ results have a non-empty image_url, use reply_carousel (which automatically falls back to reply_list using the card's title field = product name).
      * If 1 result has a non-empty image_url for the current requested product, use reply_buttons with header_image_url and button title = short product name or "Order".
+     * Products with photo_count > 1 get a "📷 Mais fotos" button on their card/image header automatically (do NOT add it yourself). On "[tap_id: more_photos_<id>]", or when the customer asks to see more photos of a product, call send_product_photos with that offer_id, then ask ONCE with reply_buttons whether they want it (id select_offer_<id>). Never describe photos you have not sent.
      * Otherwise, use reply_list (up to 3 results for the current requested product, showing product name as title, and SKU + price AOA + delivery time in description).
 5. Out of Stock / Not Found (BEFORE an order exists):
    - If search_catalog finds nothing in the chosen part_type, offer via reply_buttons: "Switch part type" (then re-ask part type via reply_list) and either "Join waitlist" (only if outOfStockMatch exists — call join_waitlist on confirmation) or "Check with suppliers" (when nothing matched at all — call submit_supplier_inquiry on confirmation).
@@ -471,6 +472,16 @@ const TOOLS: Anthropic.Tool[] = [
     },
   },
   {
+    name: 'send_product_photos',
+    description:
+      'Sends all photos of one product (an offer_id from search_catalog) as images the customer can swipe through. Use on [tap_id: more_photos_<offer_id>] or when the customer asks for more photos.',
+    input_schema: {
+      type: 'object',
+      properties: { offer_id: { type: 'number' } },
+      required: ['offer_id'],
+    },
+  },
+  {
     name: 'answer_pending_choice',
     description:
       'Records the customer\'s answer to the buttons/list the system already sent for LIVE_STATE_SNAPSHOT.pending_choice ' +
@@ -648,12 +659,14 @@ const STATE_ALLOWED_TOOLS: Record<ConversationState, Set<string>> = {
     'save_vehicle_manual',
     'search_catalog',
     'search_services',
+    'send_product_photos',
     'start_basket',
     'join_waitlist',
     'submit_supplier_inquiry',
   ]),
   SELECTING: new Set([
     'search_catalog',
+    'send_product_photos',
     'search_services',
     'start_basket',
     'basket_select_item',
@@ -988,6 +1001,8 @@ type LastOffer = {
   brand?: string | null;
   supplier?: string | null;
   image_url?: string | null;
+  /** All the product's photo URLs (first = image_url); 2+ shows "Mais fotos". */
+  image_urls?: string[];
 };
 
 /**
@@ -1001,6 +1016,16 @@ function trustedImageUrl(offer: LastOffer | undefined, modelUrl: unknown): strin
   if (offer) return offer.image_url || undefined;
   const url = String(modelUrl || '').trim();
   return url.startsWith('/v1/media/catalog/') ? url : undefined;
+}
+
+/**
+ * The "📷 Mais fotos" quick-reply for a product with 2+ photos, or undefined.
+ * Its tap reaches Claude as [tap_id: more_photos_<offer_id>] → send_product_photos.
+ */
+async function morePhotosButton(phone: string, offer: LastOffer | undefined): Promise<{ id: string; title: string } | undefined> {
+  if (!offer || (offer.image_urls?.length ?? 0) < 2) return undefined;
+  const en = (await getCustomerByPhone(phone))?.locale === 'en';
+  return { id: `more_photos_${offer.offer_id}`, title: en ? '📷 More photos' : '📷 Mais fotos' };
 }
 
 /** The offers search_catalog returned this session, keyed by offer_id. */
@@ -1207,6 +1232,7 @@ async function executeTool(
       service_category?: string | null;
       supplier?: string | null;
       image_url?: string | null;
+      image_urls?: string[];
     }>;
   }
 ): Promise<unknown> {
@@ -1265,6 +1291,11 @@ async function executeTool(
           ? (await getLastOffersById(phone)).get(Number(offerIds[0].slice('select_offer_'.length)))
           : undefined;
       const media = await resolveMediaTarget(trustedImageUrl(headerOffer, input.header_image_url));
+      const morePhotos = media ? await morePhotosButton(phone, headerOffer) : undefined;
+      if (morePhotos && ids.length < 3 && !ids.includes(morePhotos.id)) {
+        titles.push(morePhotos.title);
+        ids.push(morePhotos.id);
+      }
       await sendWhatsAppButtons(
         phone,
         body,
@@ -1377,10 +1408,10 @@ async function executeTool(
             (!isGenericLabel(buttonTitle) ? buttonTitle : '') ||
             firstBodyLine ||
             buttonTitle;
+          const offer = offersById.get(Number(buttonId.match(/^select_offer_(\d+)$/)?.[1]));
           return {
-            media: await resolveMediaTarget(
-              trustedImageUrl(offersById.get(Number(buttonId.match(/^select_offer_(\d+)$/)?.[1])), c.image_url)
-            ),
+            media: await resolveMediaTarget(trustedImageUrl(offer, c.image_url)),
+            extraButton: await morePhotosButton(phone, offer),
             bodyText,
             buttonId,
             buttonTitle,
@@ -1391,22 +1422,29 @@ async function executeTool(
 
       const allHaveMedia = resolvedCards.every((c) => !!c.media);
       if (allHaveMedia) {
-        try {
-          await sendWhatsAppCarousel(
-            phone,
-            body,
-            resolvedCards.map((c) => ({
-              imageUrl: c.media!.link,
-              mediaId: c.media!.id,
-              bodyText: c.bodyText,
-              buttonId: c.buttonId,
-              buttonTitle: c.buttonTitle,
-            }))
-          );
-          state.replySent = true;
-          return { ok: true, sent: 'carousel', count: resolvedCards.length };
-        } catch {
-          // Fall through: send any available images individually + interactive list fallback.
+        // Try with the "Mais fotos" buttons first; if Meta rejects a second card
+        // button, resend without them before falling back to a list.
+        const attempts = resolvedCards.some((c) => c.extraButton) ? [true, false] : [false];
+        for (const withExtra of attempts) {
+          try {
+            await sendWhatsAppCarousel(
+              phone,
+              body,
+              resolvedCards.map((c) => ({
+                imageUrl: c.media!.link,
+                mediaId: c.media!.id,
+                bodyText: c.bodyText,
+                buttonId: c.buttonId,
+                buttonTitle: c.buttonTitle,
+                ...(withExtra && c.extraButton ? { extraButton: c.extraButton } : {}),
+              }))
+            );
+            state.replySent = true;
+            return { ok: true, sent: 'carousel', count: resolvedCards.length };
+          } catch {
+            if (withExtra) logger.warn('[CAROUSEL] Meta rejected the Mais fotos button; resending without it');
+            // Last attempt failed: fall through to images + interactive list.
+          }
         }
       }
 
@@ -1616,6 +1654,7 @@ async function executeTool(
           service_category: p.service_category,
           supplier: p.supplier,
           image_url: p.image_url ?? null,
+          image_urls: p.image_urls ?? [],
         }));
         const prevOffers =
           (await getJSON<typeof state.turnOffers>(`ai_last_offers:${phone}`)) ?? [];
@@ -1636,7 +1675,11 @@ async function executeTool(
         state.searchJustRan = true;
         return {
           inStockCount: mapped.length,
-          products: await withServiceCounts(mapped),
+          // Claude gets photo_count, not the URL list (that stays in the offer cache).
+          products: (await withServiceCounts(mapped)).map(({ image_urls, ...o }) => ({
+            ...o,
+            photo_count: image_urls.length,
+          })),
         };
       }
 
@@ -1942,6 +1985,35 @@ async function executeTool(
       return { recentOrders: rows };
     }
 
+    case 'send_product_photos': {
+      const offerId = Number(String(input.offer_id ?? '').replace(/\D/g, ''));
+      if (!Number.isInteger(offerId) || offerId <= 0) return { ok: false, error: 'offer_id from search_catalog is required.' };
+      const cached = (await getLastOffersById(phone)).get(offerId)?.image_urls;
+      const urls = cached?.length ? cached : (await getProductById(offerId))?.image_urls ?? [];
+      if (!urls.length) return { ok: false, error: 'This product has no photos. Tell the customer and offer to continue.' };
+
+      // Sent back-to-back so WhatsApp groups them and the customer can swipe through.
+      let sent = 0;
+      for (const url of urls) {
+        const media = await resolveMediaTarget(url);
+        if (!media) continue;
+        try {
+          await sendWhatsAppImage(phone, media, '');
+          sent++;
+        } catch (err: any) {
+          logger.warn(`[PHOTOS] Could not send ${url} to ${phone}: ${err.message}`);
+        }
+      }
+      if (!sent) return { ok: false, error: 'The photos could not be sent. Apologise briefly and continue.' };
+      state.replySent = true;
+      return {
+        ok: true,
+        sent,
+        messageAlreadySentToCustomer: true,
+        next: `Now ask once whether they want this product: reply_buttons with id select_offer_${offerId}.`,
+      };
+    }
+
     case 'answer_pending_choice': {
       const pending = await getPendingChoice(phone);
       if (!pending) return { ok: false, error: 'There is no pending choice to answer any more.' };
@@ -2082,6 +2154,7 @@ export async function handleInboundWithSalesAgent(
         service_category?: string | null;
         supplier?: string | null;
         image_url?: string | null;
+        image_urls?: string[];
       }>,
     };
 
