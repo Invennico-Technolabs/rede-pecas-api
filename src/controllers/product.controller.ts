@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import { logger } from '../config/logger.js';
 import { catchAsync } from '../utils/catchAsync.js';
 import { ApiError } from '../utils/ApiError.js';
 import * as productService from '../services/product.service.js';
@@ -129,6 +130,18 @@ export const updateProductHandler = catchAsync(async (req: Request, res: Respons
 
   await updateProduct(id, fields);
   const updated = await getProductByIdAnyStatus(id);
+
+  // Back in stock from the panel (quantity 0 -> more, or re-activated with
+  // stock): tell the customers waiting for it, as the inventory import does.
+  const isAvailable = (p: Product | null) => !!p && p.active !== false && Number(p.quantity) > 0;
+  if (!isAvailable(existing) && isAvailable(updated)) {
+    try {
+      await productService.notifyRestockedOffer(id);
+    } catch (error) {
+      // The edit is saved; a failed notification must not fail the request.
+      logger.error(`[WAITLIST] restock notification failed for offer ${id}`, error);
+    }
+  }
 
   res.status(200).json({
     success: true,

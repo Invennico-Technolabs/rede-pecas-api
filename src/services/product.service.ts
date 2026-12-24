@@ -3,7 +3,6 @@ import { logger } from '../config/logger.js';
 import { ApiError } from '../utils/ApiError.js';
 import {
   searchProductsInInventory,
-  addToProductWaitlist,
   getProductById,
   getProductByIdAnyStatus,
   decrementOfferStock,
@@ -33,6 +32,7 @@ import {
   markAdminReminderSent
 } from '../models/order.model.js';
 import { getCustomerVehicles } from '../models/vehicle.model.js';
+import { addToWaitlist, claimWaitingForRestock, setWaitlistResponse } from '../models/waitlist.model.js';
 import { getCustomerByPhone } from '../models/customer.model.js';
 import { resolveMessages, resolveLocale } from './customer.service.js';
 import { sendWhatsAppMessage, notifyAdminsWithTemplate } from './whatsapp.service.js';
@@ -881,7 +881,7 @@ export async function processStockUnavailableChoice(
   }
   if (isNo) {
     await clearPendingStockUnavailableOffer(phone);
-    await addToProductWaitlist(offer.productId, phone);
+    await addToWaitlist(offer.productId, phone);
     await sendReply(phone, messages.agent.waitlistConfirmed(offer.productName));
     return true;
   }
@@ -1003,7 +1003,7 @@ export async function processWaitlistOptIn(
   const isNo = isNegativeReply(reply);
 
   if (isYes) {
-    await addToProductWaitlist(offer.productId, phone);
+    await addToWaitlist(offer.productId, phone);
     await clearPendingWaitlistOffer(phone);
     await sendReply(phone, messages.agent.waitlistConfirmed(offer.query ?? offer.productName));
     return true;
@@ -1014,6 +1014,22 @@ export async function processWaitlistOptIn(
     return true;
   }
   return false;
+}
+
+/**
+ * Notifies everyone still waiting for an offer that just came back in stock
+ * (admin stock edit in the panel; the inventory import claims its own rows
+ * inside its transaction). Each request is claimed (status 'notified') before
+ * the message goes out, so nobody is told twice.
+ */
+export async function notifyRestockedOffer(productId: number): Promise<number> {
+  const product = await getProductById(productId);
+  if (!product || product.quantity <= 0) return 0;
+  const phones = await claimWaitingForRestock(productId);
+  if (phones.length) {
+    await notifyWaitlistedCustomers([{ productId, productName: product.name, phones }]);
+  }
+  return phones.length;
 }
 
 /**
@@ -1068,16 +1084,19 @@ export async function processRestockOrderChoice(
     await clearPendingRestockOrderOffer(phone);
     const product = await getProductById(offer.productId);
     if (!product || product.quantity <= 0) {
-      await addToProductWaitlist(offer.productId, phone);
+      // Sold out again before they answered: back on the list.
+      await addToWaitlist(offer.productId, phone);
       await sendReply(phone, messages.agent.waitlistConfirmed(offer.productName));
       return true;
     }
+    await setWaitlistResponse(offer.productId, phone, 'ordered');
     await startOrderForProduct(phone, product);
     return true;
   }
   if (isNo) {
     await clearPendingRestockOrderOffer(phone);
-    await sendReply(phone, messages.agent.waitlistDeclined());
+    await setWaitlistResponse(offer.productId, phone, 'declined');
+    await sendReply(phone, messages.agent.restockDeclined());
     return true;
   }
   return false;

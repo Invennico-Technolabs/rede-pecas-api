@@ -8,6 +8,7 @@ import alertRoute from './alert.route.js';
 import customerRoute from './customer.route.js';
 import mediaRoute from './media.route.js';
 import aiRoute from './ai.route.js';
+import waitlistRoute from './waitlist.route.js';
 
 const router = express.Router();
 
@@ -20,6 +21,7 @@ const defaultRoutes = [
   { path: '/admin', route: alertRoute },
   { path: '/admin', route: customerRoute },
   { path: '/admin', route: aiRoute },
+  { path: '/admin', route: waitlistRoute },
   { path: '/media', route: mediaRoute },
 ];
 

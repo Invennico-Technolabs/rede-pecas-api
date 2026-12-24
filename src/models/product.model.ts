@@ -307,19 +307,6 @@ export async function searchProductsInInventory({
 }
 
 /**
- * Inserts a `waitlist_requests` row linking a customer to an out-of-stock
- * offer, so they can be notified on restock. No-ops if already waitlisted for that offer.
- */
-export async function addToProductWaitlist(productId: number, phone: string): Promise<void> {
-  await db.query(
-    `INSERT INTO waitlist_requests (product_id, customer_phone)
-     VALUES ($1, $2)
-     ON CONFLICT (product_id, customer_phone) DO NOTHING`,
-    [productId, phone]
-  );
-}
-
-/**
  * Decrements a confirmed offer's on-hand quantity (`product_suppliers.quantity`,
  * `offerId` being the `product_suppliers.id` an order's `product_id`/item
  * `productId` actually references) by the ordered amount, floored at 0 so a

@@ -52,6 +52,18 @@ export const alertParams: ValidationSchema = {
   }),
 };
 
+export const waitlistQuery: ValidationSchema = {
+  query: Joi.object().keys({
+    status: Joi.string().valid('waiting', 'notified', 'ordered', 'declined'),
+  }),
+};
+
+export const waitlistParams: ValidationSchema = {
+  params: Joi.object().keys({
+    id: Joi.number().integer().required(),
+  }),
+};
+
 export const customerListQuery: ValidationSchema = {
   query: Joi.object().keys({
     page: Joi.number().integer().min(1),

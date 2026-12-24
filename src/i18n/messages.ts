@@ -53,6 +53,7 @@ interface Messages {
     optionNotFound: () => string;
     waitlistConfirmed: (productName: string) => string;
     waitlistDeclined: () => string;
+    restockDeclined: () => string;
     restockNotification: (name: string, productName: string, vehicleSummary: string | null, price: string, supplier: string) => string;
     restockNotificationButtons: [string, string];
     searchListBody: (count: number, part: string, name: string) => string;
@@ -342,6 +343,8 @@ const pt: Messages = {
     waitlistConfirmed: (productName) =>
       `✅ Perfeito! Vou avisar-te assim que *${productName}* estiver disponível.`,
     waitlistDeclined: () => `Sem problema! 👍`,
+    restockDeclined: () =>
+      `Sem problema! 👍 Se precisares de alguma coisa, é só dizer — estamos aqui para ajudar.`,
     restockNotification: (name, productName, vehicleSummary, price, supplier) =>
       `📦 Boas notícias, ${name}! 🎉\n\n` +
       `A peça que estavas à espera já está disponível em stock:\n\n` +
@@ -768,6 +771,8 @@ const en: Messages = {
     waitlistConfirmed: (productName) =>
       `✅ Perfect! I'll let you know as soon as *${productName}* is available.`,
     waitlistDeclined: () => `No problem! 👍`,
+    restockDeclined: () =>
+      `No problem! 👍 If you need anything, just let us know — we're here to help.`,
     restockNotification: (name, productName, vehicleSummary, price, supplier) =>
       `📦 Great news, ${name}! 🎉\n\n` +
       `The part you were waiting for is back in stock:\n\n` +

@@ -133,10 +133,13 @@ Table waitlist_requests {
   customer_phone text [not null]
   created_at timestamptz [default: `NOW()`]
   notified_at timestamptz [note: 'set once the restock notification for this request has gone out']
+  status text [not null, default: 'waiting', note: 'waiting | notified | ordered | declined']
+  responded_at timestamptz [note: 'when the customer answered the restock message (ordered / declined)']
 
   indexes {
     product_id
     notified_at
+    status
     (product_id, customer_phone) [unique]
   }
 }

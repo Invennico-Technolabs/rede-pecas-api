@@ -4,9 +4,9 @@ import { logger } from '../config/logger.js';
 import { db } from '../config/db.js';
 import { getCustomerByPhone, updateCustomer } from '../models/customer.model.js';
 import { deleteVehicle, getCustomerVehicles, saveVehicleSession, updateVehicleDetails } from '../models/vehicle.model.js';
+import { addToWaitlist } from '../models/waitlist.model.js';
 import {
   findZeroQuantityProductMatch,
-  addToProductWaitlist,
   getProductById,
   searchProductsInInventory,
   type Product,
@@ -2085,7 +2085,7 @@ async function executeTool(
       if (!waitlisted) {
         return { ok: false, error: 'No out-of-stock offer to waitlist. Search the part first; pass outOfStockMatch.id as product_id.' };
       }
-      await addToProductWaitlist(productId, phone);
+      await addToWaitlist(productId, phone);
       const basket = await skipBasketPartFor(phone, query || waitlisted?.name || '');
       return { ok: true, productId, ...(basket ? { basket } : {}) };
     }

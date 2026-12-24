@@ -1,4 +1,5 @@
 import { db } from '../config/db.js';
+import { claimWaitingForRestock } from './waitlist.model.js';
 
 export interface RestockNotification {
   productId: number;
@@ -201,14 +202,7 @@ export async function importProductsBatch(
           groupUpdated++;
 
           if (offerRow.previous_quantity === 0 && item.quantity > 0) {
-            const waitlisted = await client.query(
-              `UPDATE waitlist_requests
-               SET notified_at = NOW()
-               WHERE product_id = $1 AND notified_at IS NULL
-               RETURNING customer_phone`,
-              [offerRow.id]
-            );
-            const phones: string[] = waitlisted.rows.map((r) => r.customer_phone);
+            const phones = await claimWaitingForRestock(offerRow.id, client);
             if (phones.length) {
               restockNotifications.push({ productId: offerRow.id, productName: item.name, phones });
             }
