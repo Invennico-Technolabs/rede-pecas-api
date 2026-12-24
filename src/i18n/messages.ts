@@ -53,6 +53,13 @@ interface Messages {
     optionNotFound: () => string;
     waitlistConfirmed: (productName: string) => string;
     waitlistDeclined: () => string;
+    restockDeclined: () => string;
+    choiceExpired: () => string;
+    serviceOfferOne: (productName: string, serviceName: string, price: string) => string;
+    serviceOfferMany: (productName: string) => string;
+    serviceAddButton: (price: string) => string;
+    servicePartOnly: () => string;
+    serviceListButton: () => string;
     restockNotification: (name: string, productName: string, vehicleSummary: string | null, price: string, supplier: string) => string;
     restockNotificationButtons: [string, string];
     searchListBody: (count: number, part: string, name: string) => string;
@@ -342,6 +349,16 @@ const pt: Messages = {
     waitlistConfirmed: (productName) =>
       `✅ Perfeito! Vou avisar-te assim que *${productName}* estiver disponível.`,
     waitlistDeclined: () => `Sem problema! 👍`,
+    restockDeclined: () =>
+      `Sem problema! 👍 Se precisares de alguma coisa, é só dizer — estamos aqui para ajudar.`,
+    choiceExpired: () => `Essa opção já não está disponível. Diz-me o que precisas e eu ajudo-te. 🙂`,
+    serviceOfferOne: (productName, serviceName, price) =>
+      `🔧 Queres que façamos a instalação de *${productName}*?\n\n*${serviceName}* — ${price}`,
+    serviceOfferMany: (productName) =>
+      `🔧 Queres um serviço de instalação para *${productName}*? Escolhe um, ou só a peça.`,
+    serviceAddButton: (price) => `✅ Sim · ${price}`,
+    servicePartOnly: () => `Só a peça`,
+    serviceListButton: () => `Ver serviços`,
     restockNotification: (name, productName, vehicleSummary, price, supplier) =>
       `📦 Boas notícias, ${name}! 🎉\n\n` +
       `A peça que estavas à espera já está disponível em stock:\n\n` +
@@ -768,6 +785,16 @@ const en: Messages = {
     waitlistConfirmed: (productName) =>
       `✅ Perfect! I'll let you know as soon as *${productName}* is available.`,
     waitlistDeclined: () => `No problem! 👍`,
+    restockDeclined: () =>
+      `No problem! 👍 If you need anything, just let us know — we're here to help.`,
+    choiceExpired: () => `That option is no longer open. Tell me what you need and I'll help you. 🙂`,
+    serviceOfferOne: (productName, serviceName, price) =>
+      `🔧 Would you like us to install *${productName}*?\n\n*${serviceName}* — ${price}`,
+    serviceOfferMany: (productName) =>
+      `🔧 Would you like an installation service for *${productName}*? Choose one, or part only.`,
+    serviceAddButton: (price) => `✅ Yes · ${price}`,
+    servicePartOnly: () => `Part only`,
+    serviceListButton: () => `View services`,
     restockNotification: (name, productName, vehicleSummary, price, supplier) =>
       `📦 Great news, ${name}! 🎉\n\n` +
       `The part you were waiting for is back in stock:\n\n` +

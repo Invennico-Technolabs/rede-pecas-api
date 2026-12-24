@@ -75,6 +75,41 @@ export async function deleteVehicle(phone: string, id: number): Promise<boolean>
   return (rowCount ?? 0) > 0;
 }
 
+export interface VehicleDetailsUpdate {
+  make: string;
+  model: string;
+  year: string;
+  engine_number: string | null;
+  license_plate: string | null;
+  // Set when make/model/year changed on a VIN-identified vehicle: the old VIN
+  // no longer describes this car.
+  clearVin: boolean;
+}
+
+/**
+ * Overwrites a customer's vehicle details with the given (already validated)
+ * values, scoped to the phone like deleteVehicle. Unlike saveVehicleSession's
+ * COALESCE merge, every field is written as given, so a correction can also
+ * clear the engine number, plate or VIN. Returns false when no row matched.
+ */
+export async function updateVehicleDetails(phone: string, id: number, fields: VehicleDetailsUpdate): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `UPDATE vehicles SET
+       make = $3,
+       model = $4,
+       year = $5,
+       engine_number = $6,
+       license_plate = $7,
+       vin = CASE WHEN $8 THEN NULL ELSE vin END,
+       needs_review = false,
+       needs_review_reason = NULL,
+       updated_at = NOW()
+     WHERE id = $1 AND phone = $2`,
+    [id, phone, fields.make, fields.model, fields.year, fields.engine_number, fields.license_plate, fields.clearVin]
+  );
+  return (rowCount ?? 0) > 0;
+}
+
 /**
  * Saves vehicle identification data to `vehicles`, marking it 'complete' —
  * updates the given row in place (COALESCE-merging in whatever fields are provided) when an `id` is passed,

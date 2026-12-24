@@ -69,12 +69,38 @@ export async function askPaymentMethod(phone: string, orderNumber: string, amoun
   const messages = await resolveMessages(phone);
   const message = messages.payment.askMethodBody(orderNumber, formatPrice(amount));
 
-  await sendReplyButtons(phone, message, messages.payment.askMethodButtons);
+  await sendReplyButtons(phone, message, messages.payment.askMethodButtons, [...PAYMENT_METHOD_TAP_IDS]);
 
   await db.query(
     `UPDATE orders SET status = 'awaiting_payment_method' WHERE number = $1`,
     [orderNumber]
   );
+}
+
+// Explicit ids on the payment-method buttons, in askMethodButtons order
+// (Bank, Multicaixa, Mobile POS): a tap is handled in code
+// (handlePaymentMethodTap), never left to the agent to interpret.
+const PAYMENT_METHOD_TAP_IDS = ['pay_bank_transfer', 'pay_multicaixa', 'pay_mobile_pos'] as const;
+
+/**
+ * Handles a tap on the payment-method buttons: confirms the method on the
+ * customer's order that is waiting for one and sends its instructions.
+ * A tap with no order waiting for a method gets the "no longer open" reply.
+ * Returns false for any other id.
+ */
+export async function handlePaymentMethodTap(phone: string, replyId: string): Promise<boolean> {
+  if (!(PAYMENT_METHOD_TAP_IDS as readonly string[]).includes(replyId)) return false;
+  const order = await getLatestOrderByStatus(phone, ['awaiting_payment_method', 'awaiting_bank_subtype', 'awaiting_payment_proof']);
+  if (!order) {
+    const messages = await resolveMessages(phone);
+    await sendReply(phone, messages.agent.choiceExpired());
+    return true;
+  }
+  const method = await resolvePaymentMethod(phone, replyId.slice('pay_'.length));
+  if (!method) return false;
+  const amount = await getOrderAmount(order.number);
+  await confirmMethodAndSendInstructions(phone, order.number, amount, method);
+  return true;
 }
 
 /**

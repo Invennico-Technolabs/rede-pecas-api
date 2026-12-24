@@ -186,11 +186,11 @@ All proactive admin WhatsApp notifications currently use free-form messages, whi
 - [ ] **`WHATSAPP_BUSINESS_ACCOUNT_ID` / token permission**: Meta rejects the current value, so templates cannot be listed.
 - [ ] **§7 acceptance scenarios** run in Portuguese.
 - [ ] **Client demo.**
-- [ ] **Proforma PDF page break** for orders with 8+ items.
-- [ ] **Agent tool to edit an existing vehicle** (today a customer can only add one, or reject a misread document photo).
-- [ ] **Tighter product search**: "air filter" also returns the cabin filter.
+- [x] **Proforma PDF page break** for orders with 8+ items: proforma and invoice tables break across pages with a repeated header (9c3248e).
+- [x] **Agent tool to edit an existing vehicle**: `edit_vehicle` updates a vehicle on file (same validation as `save_vehicle_manual`; clears the VIN when make/model/year change) or removes it. Needs a phone test.
+- [x] **Tighter product search**: "air filter" no longer returns the cabin filter; rows naming the exact part win when any exist (abbafea). Needs a phone test.
 - [ ] **Catalog image library: phone + admin test** (branch `feat/catalog-image-library`): bulk upload, sheet `images` column (products and services), missing-names warning, admin gallery (reorder/remove/add), carousel + "📷 Mais fotos". See TEST_DATA_PHASE1.md section E.
 - [ ] **Railway Volume**: attach a volume to rede-pecas-api and set `STORAGE_DIR` to its mount path before relying on uploaded images in production (a redeploy wipes the container disk).
-- [ ] **Admin alerts feed**: the panel doesn't read `GET /v1/admin/alerts` yet (only the WhatsApp pushes reach admins). Decide: build it now, or leave it to Phase 2.
+- [x] **Admin alerts feed**: built 2026-12-24 — a bell in the admin header (unread badge, list, mark read / mark all read, link to the order) polling `GET /v1/admin/alerts`. Needs a panel test.
 
 *Out of scope:* the Vendus invoicing integration (Workstream E) was dropped on 2026-12-23. The PDFKit final invoice stays the only implementation.

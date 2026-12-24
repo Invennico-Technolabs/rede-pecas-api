@@ -54,6 +54,149 @@ export interface ProformaLineItem {
   isService?: boolean;
 }
 
+type PdfDoc = InstanceType<typeof PDFDocument>;
+
+// Layout bounds on an A4 page (842pt tall). Content stops at CONTENT_BOTTOM
+// so it never runs into the proforma footer rule drawn at y = 760.
+const PAGE_TOP = 50;
+const CONTENT_BOTTOM = 745;
+const TABLE_X = 50;
+const TABLE_WIDTH = 495;
+const HEADER_HEIGHT = 28;
+const ROW_HEIGHT = 36;
+const SERVICE_HEADER_HEIGHT = 24;
+const SERVICE_ROW_HEIGHT = 28;
+
+/** Column labels both PDFs share (from `pdf.proforma` / `pdf.invoice`). */
+interface LineItemTableLabels {
+  tableDescription: string;
+  tableReference: string;
+  tableQty: string;
+  tableUnitPrice: string;
+  tableTotal: string;
+  servicesHeader: () => string;
+  servicesTotal: () => string;
+}
+
+/** Colours and options that differ between the proforma and the invoice. */
+interface LineItemTableTheme {
+  headerColor: string;
+  rowColor: string;
+  serviceHeaderColor: string;
+  serviceRowColor: string;
+  // Thin grey border around each table segment (proforma only).
+  border: boolean;
+  // Draws page furniture (e.g. the footer) before a new page is added.
+  beforePageBreak?: () => void;
+}
+
+/**
+ * Adds a page when `needed` points no longer fit below `y`, and returns the
+ * y to continue drawing at.
+ */
+function ensureRoom(doc: PdfDoc, y: number, needed: number, theme: LineItemTableTheme): number {
+  if (y + needed <= CONTENT_BOTTOM) return y;
+  theme.beforePageBreak?.();
+  doc.addPage();
+  return PAGE_TOP;
+}
+
+/**
+ * Draws the products table and, when present, the services section, from
+ * `startY`, breaking onto new pages as needed and repeating the column
+ * header on each one. Returns the y just below the last thing drawn.
+ */
+function drawLineItemTables(
+  doc: PdfDoc,
+  lineItems: ProformaLineItem[],
+  startY: number,
+  labels: LineItemTableLabels,
+  theme: LineItemTableTheme
+): number {
+  const products = lineItems.filter((line) => !line.isService);
+  const services = lineItems.filter((line) => line.isService);
+
+  const strokeSegment = (top: number, bottom: number) => {
+    if (!theme.border) return;
+    doc.rect(TABLE_X, top, TABLE_WIDTH, bottom - top).strokeColor('#CCCCCC').lineWidth(0.5).stroke();
+  };
+
+  const drawProductHeader = (y: number): number => {
+    doc.rect(TABLE_X, y, TABLE_WIDTH, HEADER_HEIGHT).fillColor(theme.headerColor).fill();
+    doc.fontSize(10).fillColor('#FFFFFF').font('Helvetica-Bold')
+      .text(labels.tableDescription, 60, y + 9)
+      .text(labels.tableReference, 265, y + 9)
+      .text(labels.tableQty, 360, y + 9, { width: 30, align: 'center' })
+      .text(labels.tableUnitPrice, 395, y + 9, { width: 75, align: 'right' })
+      .text(labels.tableTotal, 475, y + 9, { width: 65, align: 'right' });
+    return y + HEADER_HEIGHT;
+  };
+
+  // Products: header plus at least one row must fit before starting.
+  let segmentTop = ensureRoom(doc, startY, HEADER_HEIGHT + ROW_HEIGHT, theme);
+  let y = drawProductHeader(segmentTop);
+  for (const line of products) {
+    // A long name wraps; the row grows so the supplier note sits below it.
+    doc.fontSize(10).font('Helvetica');
+    const descriptionHeight = doc.heightOfString(line.description, { width: 195 });
+    const noteHeight = line.supplierNote ? 11 : 0;
+    const rowHeight = Math.max(ROW_HEIGHT, 6 + descriptionHeight + noteHeight + 6);
+
+    if (y + rowHeight > CONTENT_BOTTOM) {
+      strokeSegment(segmentTop, y);
+      segmentTop = ensureRoom(doc, y, rowHeight, theme);
+      y = drawProductHeader(segmentTop);
+    }
+    doc.rect(TABLE_X, y, TABLE_WIDTH, rowHeight).fillColor(theme.rowColor).fill();
+    doc.fontSize(10).fillColor('#333333').font('Helvetica')
+      .text(line.description, 60, y + 6, { width: 195 })
+      .text(line.reference, 265, y + 12)
+      .text('1', 360, y + 12, { width: 30, align: 'center' })
+      .text(formatPrice(line.price), 395, y + 12, { width: 75, align: 'right' })
+      .text(formatPrice(line.price), 475, y + 12, { width: 65, align: 'right' });
+    if (line.supplierNote) {
+      doc.fontSize(8).fillColor('#777777').text(line.supplierNote, 60, y + 6 + descriptionHeight + 1);
+    }
+    y += rowHeight;
+  }
+  strokeSegment(segmentTop, y);
+
+  if (services.length === 0) return y;
+
+  const drawServiceHeader = (top: number): number => {
+    doc.rect(TABLE_X, top, TABLE_WIDTH, SERVICE_HEADER_HEIGHT).fillColor(theme.serviceHeaderColor).fill();
+    doc.fontSize(10).fillColor('#FFFFFF').font('Helvetica-Bold')
+      .text(labels.tableDescription, 60, top + 7)
+      .text(labels.tableTotal, 475, top + 7, { width: 65, align: 'right' });
+    return top + SERVICE_HEADER_HEIGHT;
+  };
+
+  // Section title (20 gap + 18 label) stays with its header and first row.
+  const labelY = ensureRoom(doc, y + 20, 18 + SERVICE_HEADER_HEIGHT + SERVICE_ROW_HEIGHT, theme);
+  doc.fontSize(11).fillColor(theme.headerColor).font('Helvetica-Bold').text(labels.servicesHeader(), 50, labelY);
+  segmentTop = labelY + 18;
+  y = drawServiceHeader(segmentTop);
+  for (const line of services) {
+    if (y + SERVICE_ROW_HEIGHT > CONTENT_BOTTOM) {
+      strokeSegment(segmentTop, y);
+      segmentTop = ensureRoom(doc, y, SERVICE_ROW_HEIGHT, theme);
+      y = drawServiceHeader(segmentTop);
+    }
+    doc.rect(TABLE_X, y, TABLE_WIDTH, SERVICE_ROW_HEIGHT).fillColor(theme.serviceRowColor).fill();
+    doc.fontSize(10).fillColor('#333333').font('Helvetica')
+      .text(line.description, 60, y + 8, { width: 400 })
+      .text(formatPrice(line.price), 475, y + 8, { width: 65, align: 'right' });
+    y += SERVICE_ROW_HEIGHT;
+  }
+  strokeSegment(segmentTop, y);
+
+  const servicesTotal = services.reduce((sum, line) => sum + (Number(line.price) || 0), 0);
+  const totalY = ensureRoom(doc, y + 6, 14, theme);
+  doc.fontSize(9).fillColor(theme.headerColor).font('Helvetica-Bold')
+    .text(`${labels.servicesTotal()}: ${formatPrice(servicesTotal)}`, 50, totalY, { width: 495, align: 'right' });
+  return totalY + 14;
+}
+
 /**
  * Renders a locale-aware proforma invoice PDF for an order (one row per
  * line item, totals, and payment instructions) to a temp file and resolves
@@ -100,71 +243,27 @@ export async function generateProformaPDF(
       .text(pc.whatsappLabel(phone), 50, 178)
       .text(pc.clientDataNote, 50, 193);
 
-    const products = lineItems.filter((line) => !line.isService);
-    const services = lineItems.filter((line) => line.isService);
+    // Footer rule + text, drawn on every page (before each break and at the end).
+    const drawFooter = () => {
+      doc.moveTo(50, 760).lineTo(545, 760).strokeColor('#2E6DA4').lineWidth(1).stroke();
+      doc.fontSize(8).fillColor('#999999').font('Helvetica')
+        .text(pc.footer, 50, 768, { align: 'center', width: 495 });
+    };
+    const theme: LineItemTableTheme = {
+      headerColor: '#1A3A5C',
+      rowColor: '#F5F7FA',
+      serviceHeaderColor: '#2E6DA4',
+      serviceRowColor: '#EAF1F8',
+      border: true,
+      beforePageBreak: drawFooter,
+    };
 
-    const tY = 240;
-    const ROW_HEIGHT = 36;
-    doc.rect(50, tY, 495, 28).fillColor('#1A3A5C').fill();
-    doc.fontSize(10).fillColor('#FFFFFF').font('Helvetica-Bold')
-      .text(pc.tableDescription, 60, tY + 9)
-      .text(pc.tableReference, 265, tY + 9)
-      .text(pc.tableQty, 360, tY + 9, { width: 30, align: 'center' })
-      .text(pc.tableUnitPrice, 395, tY + 9, { width: 75, align: 'right' })
-      .text(pc.tableTotal, 475, tY + 9, { width: 65, align: 'right' });
-
-    products.forEach((line, i) => {
-      const iY = tY + 28 + i * ROW_HEIGHT;
-      doc.rect(50, iY, 495, ROW_HEIGHT).fillColor('#F5F7FA').fill();
-      doc.fontSize(10).fillColor('#333333').font('Helvetica')
-        .text(line.description, 60, iY + 6, { width: 195 })
-        .text(line.reference, 265, iY + 12)
-        .text('1', 380, iY + 12, { width: 30, align: 'center' })
-        .text(formatPrice(line.price), 395, iY + 12, { width: 75, align: 'right' })
-        .text(formatPrice(line.price), 475, iY + 12, { width: 65, align: 'right' });
-      if (line.supplierNote) {
-        doc.fontSize(8).fillColor('#777777').text(line.supplierNote, 60, iY + 22);
-      }
-    });
-
-    const tableBodyHeight = products.length * ROW_HEIGHT;
-    doc.rect(50, tY, 495, 28 + tableBodyHeight).strokeColor('#CCCCCC').lineWidth(0.5).stroke();
-
-    let contentEndY = tY + 28 + tableBodyHeight;
-
-    if (services.length > 0) {
-      const SERVICE_ROW_HEIGHT = 28;
-      const svcHeaderLabelY = contentEndY + 20;
-      doc.fontSize(11).fillColor('#1A3A5C').font('Helvetica-Bold').text(pc.servicesHeader(), 50, svcHeaderLabelY);
-
-      const svcHeaderY = svcHeaderLabelY + 18;
-      doc.rect(50, svcHeaderY, 495, 24).fillColor('#2E6DA4').fill();
-      doc.fontSize(10).fillColor('#FFFFFF').font('Helvetica-Bold')
-        .text(pc.tableDescription, 60, svcHeaderY + 7)
-        .text(pc.tableTotal, 475, svcHeaderY + 7, { width: 65, align: 'right' });
-
-      services.forEach((line, i) => {
-        const iY = svcHeaderY + 24 + i * SERVICE_ROW_HEIGHT;
-        doc.rect(50, iY, 495, SERVICE_ROW_HEIGHT).fillColor('#EAF1F8').fill();
-        doc.fontSize(10).fillColor('#333333').font('Helvetica')
-          .text(line.description, 60, iY + 8, { width: 400 })
-          .text(formatPrice(line.price), 475, iY + 8, { width: 65, align: 'right' });
-      });
-
-      const svcBodyHeight = services.length * SERVICE_ROW_HEIGHT;
-      doc.rect(50, svcHeaderY, 495, 24 + svcBodyHeight).strokeColor('#CCCCCC').lineWidth(0.5).stroke();
-
-      const servicesTotal = services.reduce((sum, line) => sum + (Number(line.price) || 0), 0);
-      const svcTotalY = svcHeaderY + 24 + svcBodyHeight + 6;
-      doc.fontSize(9).fillColor('#1A3A5C').font('Helvetica-Bold')
-        .text(`${pc.servicesTotal()}: ${formatPrice(servicesTotal)}`, 50, svcTotalY, { width: 495, align: 'right' });
-
-      contentEndY = svcTotalY + 14;
-    }
+    const contentEndY = drawLineItemTables(doc, lineItems, 240, pc, theme);
 
     const total = lineItems.reduce((sum, line) => sum + (Number(line.price) || 0), 0);
 
-    const totalY = contentEndY + 36;
+    // The total, payment instructions and terms note (~205pt) stay together.
+    const totalY = ensureRoom(doc, contentEndY + 36, 205, theme);
     doc.rect(350, totalY, 195, 28).fillColor('#1A3A5C').fill();
     doc.fontSize(12).fillColor('#FFFFFF').font('Helvetica-Bold')
       .text(pc.totalDue, 360, totalY + 8)
@@ -183,9 +282,7 @@ export async function generateProformaPDF(
     doc.fontSize(9).fillColor('#777777').font('Helvetica')
       .text(pc.termsNote, 50, payY + 120, { width: 495 });
 
-    doc.moveTo(50, 760).lineTo(545, 760).strokeColor('#2E6DA4').lineWidth(1).stroke();
-    doc.fontSize(8).fillColor('#999999')
-      .text(pc.footer, 50, 768, { align: 'center', width: 495 });
+    drawFooter();
 
     doc.end();
     stream.on('finish', async () => {
@@ -356,64 +453,20 @@ export async function generateInvoicePDF(
       .text(mc.nameLabel(clientName), 50, 178)
       .text(mc.whatsappLabel(order.customer_phone), 50, 193);
 
-    const tY = 240;
-    doc.rect(50, tY, 495, 28).fillColor('#2E7D32').fill();
-    doc.fontSize(10).fillColor('#FFFFFF').font('Helvetica-Bold')
-      .text(mc.tableDescription, 60, tY + 9)
-      .text(mc.tableReference, 265, tY + 9)
-      .text(mc.tableQty, 360, tY + 9, { width: 30, align: 'center' })
-      .text(mc.tableUnitPrice, 395, tY + 9, { width: 75, align: 'right' })
-      .text(mc.tableTotal, 475, tY + 9, { width: 65, align: 'right' });
+    const theme: LineItemTableTheme = {
+      headerColor: '#2E7D32',
+      rowColor: '#F1F8E9',
+      serviceHeaderColor: '#2E7D32',
+      serviceRowColor: '#F1F8E9',
+      border: false,
+    };
 
-    const ROW_HEIGHT = 36;
-
-    const products = lineItems.filter((line) => !line.isService);
-    const services = lineItems.filter((line) => line.isService);
-
-    products.forEach((line, i) => {
-      const iY = tY + 28 + i * ROW_HEIGHT;
-      doc.rect(50, iY, 495, ROW_HEIGHT).fillColor('#F1F8E9').fill();
-      doc.fontSize(10).fillColor('#333333').font('Helvetica')
-        .text(line.description, 60, iY + 6, { width: 195 })
-        .text(line.reference, 265, iY + 12)
-        .text('1', 360, iY + 12, { width: 30, align: 'center' })
-        .text(formatPrice(line.price), 395, iY + 12, { width: 75, align: 'right' })
-        .text(formatPrice(line.price), 475, iY + 12, { width: 65, align: 'right' });
-    });
-
-    let contentEndY = tY + 28 + products.length * ROW_HEIGHT;
-
-    if (services.length > 0) {
-      const SERVICE_ROW_HEIGHT = 28;
-      const svcHeaderLabelY = contentEndY + 20;
-      doc.fontSize(11).fillColor('#2E7D32').font('Helvetica-Bold').text(mc.servicesHeader(), 50, svcHeaderLabelY);
-
-      const svcHeaderY = svcHeaderLabelY + 18;
-      doc.rect(50, svcHeaderY, 495, 24).fillColor('#2E7D32').fill();
-      doc.fontSize(10).fillColor('#FFFFFF').font('Helvetica-Bold')
-        .text(mc.tableDescription, 60, svcHeaderY + 7)
-        .text(mc.tableTotal, 475, svcHeaderY + 7, { width: 65, align: 'right' });
-
-      services.forEach((line, i) => {
-        const iY = svcHeaderY + 24 + i * SERVICE_ROW_HEIGHT;
-        doc.rect(50, iY, 495, SERVICE_ROW_HEIGHT).fillColor('#F1F8E9').fill();
-        doc.fontSize(10).fillColor('#333333').font('Helvetica')
-          .text(line.description, 60, iY + 8, { width: 400 })
-          .text(formatPrice(line.price), 475, iY + 8, { width: 65, align: 'right' });
-      });
-
-      const svcBodyHeight = services.length * SERVICE_ROW_HEIGHT;
-      const servicesTotal = services.reduce((sum, line) => sum + (Number(line.price) || 0), 0);
-      const svcTotalY = svcHeaderY + 24 + svcBodyHeight + 6;
-      doc.fontSize(9).fillColor('#2E7D32').font('Helvetica-Bold')
-        .text(`${mc.servicesTotal()}: ${formatPrice(servicesTotal)}`, 50, svcTotalY, { width: 495, align: 'right' });
-
-      contentEndY = svcTotalY + 14;
-    }
+    const contentEndY = drawLineItemTables(doc, lineItems, 240, mc, theme);
 
     const total = lineItems.reduce((sum, line) => sum + (Number(line.price) || 0), 0);
 
-    const totalY = contentEndY + 36;
+    // The total and the AGT stamp below it (~135pt) stay together.
+    const totalY = ensureRoom(doc, contentEndY + 36, 135, theme);
     doc.rect(350, totalY, 195, 28).fillColor('#2E7D32').fill();
     doc.fontSize(12).fillColor('#FFFFFF').font('Helvetica-Bold')
       .text(mc.totalPaid, 360, totalY + 8)

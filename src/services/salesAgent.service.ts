@@ -3,20 +3,16 @@ import { config } from '../config/config.js';
 import { logger } from '../config/logger.js';
 import { db } from '../config/db.js';
 import { getCustomerByPhone, updateCustomer } from '../models/customer.model.js';
-import { deleteVehicle, getCustomerVehicles, saveVehicleSession } from '../models/vehicle.model.js';
+import { deleteVehicle, getCustomerVehicles, saveVehicleSession, updateVehicleDetails } from '../models/vehicle.model.js';
+import { addToWaitlist } from '../models/waitlist.model.js';
 import {
   findZeroQuantityProductMatch,
-  addToProductWaitlist,
   getProductById,
   searchProductsInInventory,
   type Product,
   isCatalogVehicle,
 } from '../models/product.model.js';
-import {
-  getMatchingServicesByCategory,
-  getServiceById,
-  serviceCoversCategory,
-} from '../models/service.model.js';
+import { getMatchingServicesByCategory } from '../models/service.model.js';
 import {
   createMultiItemOrder,
   createOrder,
@@ -24,7 +20,6 @@ import {
   getOrderAmount,
   getOrderByNumber,
   type MultiItemDraft,
-  type OrderServiceSnapshot,
 } from '../models/order.model.js';
 import {
   getOrCreateActiveConversation,
@@ -36,6 +31,7 @@ import {
 import { createAlert } from '../models/alert.model.js';
 import * as vehicleService from './vehicle.service.js';
 import * as productService from './product.service.js';
+import { applyServiceChoice } from './serviceOffer.service.js';
 import * as paymentService from './payment.service.js';
 import * as sessionService from './session.service.js';
 import * as validationService from './validation.service.js';
@@ -113,6 +109,7 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
      * If they already gave a 17-char VIN or make/model/year in their message (e.g. "water pump for 2018 Land Cruiser"), immediately call identify_vehicle_by_vin or save_vehicle_manual (checking for inconsistencies or implausible years and asking to confirm if conflicting), then continue straight to Part Type.
      * Otherwise, send reply_buttons with 3 options: VIN (id: vid_vin), Photo of Livrete (id: vid_doc), Manual entry (id: vid_manual).
    - If the customer has 2+ vehicles and hasn't specified which one, ask using reply_list.
+   - If the customer says a saved vehicle is wrong or has changed ("it's a 2016, not 2015", "wrong model", "I sold the Corolla"), call edit_vehicle on that vehicle_id (update or remove) — never save_vehicle_manual, which would add a second car.
 4. Part Type & Catalog Search:
    - SMART EXTRACTION: If the customer already sent their name, vehicle, part type, and/or part(s) in one sentence, save all provided data immediately and skip straight to the next missing step.
    - BEFORE calling search_catalog, ALWAYS ask the customer for Part Type using reply_list (NEVER reply_buttons!) with all 5 options: OEM, Aftermarket, New, Second Hand, and Any — UNLESS the customer already specified one in their message.
@@ -125,7 +122,7 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
      5) Keep going until basket_select_item / basket_skip_item returns readyToOrder: true (remaining_parts is empty).
      6) THEN call create_order ONCE passing all selected offer_id(s) together so ONE combined stock confirmation goes to the admin.
      7) If the customer cancels or changes their whole request mid-basket, call cancel_basket before doing anything else.
-   - When the customer taps a product button/list row you receive "[SELECTED_OFFER_ID: <id>] <name>". If a basket is active, the system has ALREADY recorded that pick and adds a [SYSTEM NOTE] with the result: do NOT call basket_select_item for it — follow the note (continue with nextPart, or call create_order when readyToOrder is true). Without a basket, it is a single-product pick: call create_order. In both cases, if a [SYSTEM NOTE] lists installation services, follow rule 6a before create_order.
+   - When the customer taps a product button/list row you receive "[SELECTED_OFFER_ID: <id>] <name>". If a basket is active, the system has ALREADY recorded that pick and adds a [SYSTEM NOTE] with the result: do NOT call basket_select_item for it — follow the note (continue with nextPart, or call create_order when readyToOrder is true). Without a basket, it is a single-product pick: call create_order.
    - If the customer names a part to drop ("skip the air filter", "only these 2"), call basket_skip_item for each part to drop, then create_order once readyToOrder is true.
    - Inside a basket, join_waitlist and submit_supplier_inquiry remove that part from the basket by themselves (their result shows the updated basket).
    - ALWAYS pass vehicle_make, vehicle_model and vehicle_year to search_catalog for the vehicle the part is for (one from LIVE_STATE_SNAPSHOT vehicles, or the one just saved), so only parts that fit it are shown. If the customer has several vehicles and it is unclear which, ask first. If save_vehicle_manual failed, do NOT search: resolve the vehicle first. Only universal items (engine oil, grease, tools) may be searched without a vehicle.
@@ -141,20 +138,15 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
    - If search_catalog finds nothing in the chosen part_type, offer via reply_buttons: "Switch part type" (then re-ask part type via reply_list) and either "Join waitlist" (only if outOfStockMatch exists — call join_waitlist on confirmation) or "Check with suppliers" (when nothing matched at all — call submit_supplier_inquiry on confirmation).
    - AFTER an order exists, an item the team marks unavailable is handled by the system (it sends the customer its own alternatives list / waitlist buttons). NEVER search alternatives or create a new order for it yourself — pass the customer's answer on with answer_pending_choice (rule 11).
 6. Order Creation:
-   - Single product: once customer selects the item, IMMEDIATELY call create_order passing its exact offer_id (NOT list index 1/2/3!) from search_catalog — unless a [SYSTEM NOTE] lists installation services: then ask rule 6a first.
+   - Single product: once customer selects the item, IMMEDIATELY call create_order passing its exact offer_id (NOT list index 1/2/3!) from search_catalog.
    - Multi-product: keep track of the selected offer_id(s) as the customer picks one by one; once all requested products are resolved, call create_order ONCE with ALL selected offer_id(s) together.
    - NEVER ask for Individual/Company, NIF, Address, or Payment Method BEFORE create_order + admin stock confirmation! Those are collected automatically after the admin confirms stock.
    - When create_order returns messageAlreadySentToCustomer: true, do NOT send a duplicate "order created / checking stock" message.
    - An older unpaid order does NOT block a new purchase: search, let them choose, and call create_order for the new items as usual (the old order stays open and can still be paid). Never say an order is created or being created unless create_order succeeded on this turn.
-6a. Installation Services (optional add-on, offered ONCE per order):
-   - When a [SYSTEM NOTE] lists services for the chosen part(s) (or the part's search result showed services_available > 0 — then call search_services with its service_category first), ask ONE question before create_order, with the service name and price in AOA:
-     * One part: reply_buttons with up to 2 services, id "add_service_<service_id>_offer_<offer_id>", plus id "no_service_offer_<offer_id>" (title "Só a peça" / "Part only").
-     * Several parts: reply_list with one row per service, id "add_service_<service_id>_offer_<offer_id>", plus a last row id "no_service" ("Sem serviço" / "No service").
-   - Tap "[tap_id: add_service_<S>_offer_<O>]" → call create_order with product_ids [<O>] (ignored in a basket) and services [{ offer_id: <O>, service_id: <S> }]. If the customer asks in words for more than one service, pass each one.
-   - Tap "no_service…" or a clear "no" → call create_order without services.
-   - NEVER attach a service the customer did not accept, never ask twice, and never invent a service_id or price.
-7. Customer Details & Proforma: ONLY when LIVE_STATE_SNAPSHOT shows an order with status 'awaiting_customer_details'. The system has already sent the first question when stock was confirmed; you own every step after it:
-   - [tap_id: order_profile_use_saved] → the saved type/NIF/address are kept: call send_proforma_and_payment_options straight away.
+   - An order with status stock_unavailable is CLOSED. It never blocks a new order, even for the same part: if search_catalog now returns that part in stock, it IS available — offer it and call create_order when they pick it. Never tell the customer it is still unavailable because of that old order.
+6a. Installation Services: the SYSTEM offers them, one question per part, AFTER the supplier confirms stock (pending_choice service_pick). NEVER offer, list or ask about installation services before or during create_order, and never send add_service buttons yourself. If the customer asks about installation before ordering, say they will be asked for each part once the supplier confirms stock. A customer who wants ONLY a service (no part) can still be helped with search_services.
+7. Customer Details & Proforma: ONLY when LIVE_STATE_SNAPSHOT shows an order with status 'awaiting_customer_details' and pending_choice is not service_pick (the per-part service questions come first). The system sends the first details question itself; you own every step after it:
+   - The "use saved details" tap and the payment-method button taps are handled by the system (it sends the summary, proforma and payment instructions itself). If the customer says in words to use the saved details, call send_proforma_and_payment_options; if they name a payment method in words, call select_payment_method. Never apologise for or disown messages the system sent: they are part of the normal flow.
    - [tap_id: order_profile_edit] → ask Individual or Company via reply_buttons, then collect the details again.
    - [tap_id: customer_type_individual] / [tap_id: customer_type_company] → save_customer_profile with that customer_type.
    - Company: NIF is required, then the delivery address. Individual: the delivery address, then ask whether they want a NIF on the invoice (optional — "no" is fine).
@@ -164,8 +156,9 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
 9. Order Statuses & Approved Orders:
    - IMPORTANT: Order status 'approved' means PAYMENT IS ALREADY CONFIRMED and the invoice is issued — NEVER ask for payment or say the team will arrange payment collection for an 'approved' order. Only mention delivery/pickup if applicable.
 10. Off-Script Questions Mid-Flow: Answer delivery, pricing, OEM vs. Aftermarket, compatibility, or order-status questions truthfully using tools, then smoothly return to the active step's buttons/list.
+   - "How does this work?" → explain the steps briefly with reply_text: tell us the part → we show options that fit your vehicle → you pick → we confirm stock with the supplier → you choose installation services per part if any → delivery details → proforma → payment (bank transfer, Multicaixa Express or Mobile POS) → invoice and delivery.
 11. pending_choice: when LIVE_STATE_SNAPSHOT.pending_choice is not null, the system has already sent the customer a list/buttons (a vehicle read from their document photo, an alternative pick, alternatives-or-waitlist, waitlist opt-in, or restock re-order).
-   - If the message answers it — a tap on those buttons/list ([tap_id: …]) or words meaning the same ("the second one", "sim", "lista de espera", "não obrigado") — IMMEDIATELY call answer_pending_choice. For alternative_pick, option_number is the row number (tap_id option_N → N; a skip row, if pending_choice lists one, is the last row). The system then sends the next message itself: do NOT send another reply — EXCEPT vehicle_confirm, where the tool result says what to do next and you write the reply.
+   - Taps on the alternatives list, the alternatives/waitlist buttons, the waitlist opt-in buttons, the restock buttons and the installation service questions are handled by the system before you see them. If the message answers the pending choice in words ("the second one", "sim", "lista de espera", "não obrigado") or with a [tap_id: …] — IMMEDIATELY call answer_pending_choice. Never just say "noted" or "the team will confirm" instead. For alternative_pick, option_number is the row number (a skip row, if pending_choice lists one, is the last row). For service_pick, option_number is the service's number in pending_choice; choice "no" means part only; a plain "yes" with a single service means that service. The system then sends the next message itself: do NOT send another reply — EXCEPT vehicle_confirm, where the tool result says what to do next and you write the reply.
    - If they ask a question instead, answer briefly with reply_text, then ask them to pick from the options already sent.
    - NEVER call search_catalog, start_basket or create_order for that item.`;
 
@@ -318,6 +311,26 @@ const TOOLS: Anthropic.Tool[] = [
     },
   },
   {
+    name: 'edit_vehicle',
+    description:
+      'Corrects or removes a vehicle ALREADY on file (vehicle_id from LIVE_STATE_SNAPSHOT vehicles). Use when the customer says a saved vehicle is wrong, changed, or should be removed — never save_vehicle_manual for that (it would add a second car). ' +
+      'action "update": pass only the fields to change; the rest are kept, and the result is validated like save_vehicle_manual. Send an empty string to clear engine_number or license_plate. ' +
+      'action "remove": deletes that vehicle. If the customer has 2+ vehicles and it is unclear which one, ask first with reply_list.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        vehicle_id: { type: 'integer' },
+        action: { type: 'string', enum: ['update', 'remove'] },
+        make: { type: 'string' },
+        model: { type: 'string' },
+        year: { type: 'string' },
+        engine_number: { type: 'string' },
+        license_plate: { type: 'string' },
+      },
+      required: ['vehicle_id', 'action'],
+    },
+  },
+  {
     name: 'search_catalog',
     description:
       'Searches in-stock products (parts, accessories, lubricants) in PostgreSQL with vehicle-fit check and optional product_type filter. The catalog is in ENGLISH: query must be the English part name with typos fixed (e.g. "brake pads", never "pastilhas de travão"). Put ONLY the part name in query (NEVER include OEM/Aftermarket inside query — pass that in product_type). If the customer asked for 2+ parts, you MUST call start_basket FIRST before calling search_catalog. Also returns outOfStockMatch and image_url.',
@@ -393,25 +406,13 @@ const TOOLS: Anthropic.Tool[] = [
   {
     name: 'create_order',
     description:
-      'Creates an order in PostgreSQL for one or more product_supplier offer IDs, moves it to awaiting_stock_confirmation, and notifies admins. Pass services only for services the customer explicitly accepted.',
+      'Creates an order in PostgreSQL for one or more product_supplier offer IDs, moves it to awaiting_stock_confirmation, and notifies admins. Installation services are not part of it: the system offers them per part after stock is confirmed.',
     input_schema: {
       type: 'object',
       properties: {
         product_ids: { type: 'array', items: { type: 'number' } },
         part_type: { type: 'string' },
         search_query: { type: 'string' },
-        services: {
-          type: 'array',
-          description: 'Services the customer accepted, at most one per offer: { offer_id, service_id } (service_id from search_services).',
-          items: {
-            type: 'object',
-            properties: {
-              offer_id: { type: 'number' },
-              service_id: { type: 'number' },
-            },
-            required: ['offer_id', 'service_id'],
-          },
-        },
       },
       required: ['product_ids'],
     },
@@ -489,7 +490,8 @@ const TOOLS: Anthropic.Tool[] = [
     description:
       'Records the customer\'s answer to the buttons/list the system already sent for LIVE_STATE_SNAPSHOT.pending_choice ' +
       '(the system knows which offer it is). alternative_pick: choice "option" with option_number = the row number ' +
-      '(from tap_id option_N, or the number they typed; if the list has a skip row it is the LAST row), or choice "no" to skip (only when there is a skip row). ' +
+      '(the number they typed or said; if the list has a skip row it is the LAST row), or choice "no" to skip (only when there is a skip row). ' +
+      'service_pick: choice "option" with option_number = the service number listed in pending_choice, "yes" when only one service is listed, "no" = part only. ' +
       'alternatives_or_waitlist: "yes" = show alternatives, "no" = join the waitlist. ' +
       'waitlist_opt_in / restock_reorder: "yes" or "no". The system sends the follow-up message itself. ' +
       'vehicle_confirm (vehicle read from a document photo): "yes" keeps it, "no" removes it — for this one YOU write the next reply.',
@@ -541,7 +543,8 @@ type PendingChoice =
     }
   | { kind: 'alternatives_or_waitlist'; offer: Offer<typeof sessionService.getPendingStockUnavailableOffer>; description: string }
   | { kind: 'waitlist_opt_in'; offer: Offer<typeof sessionService.getPendingWaitlistOffer>; description: string }
-  | { kind: 'restock_reorder'; offer: Offer<typeof sessionService.getPendingRestockOrderOffer>; description: string };
+  | { kind: 'restock_reorder'; offer: Offer<typeof sessionService.getPendingRestockOrderOffer>; description: string }
+  | { kind: 'service_pick'; offer: Offer<typeof sessionService.getPendingServiceOffer>; description: string };
 
 /**
  * Finds the pending choice to answer, if any. A vehicle read from a photo
@@ -549,19 +552,30 @@ type PendingChoice =
  * an open alternatives list first, a restock offer last.
  */
 async function getPendingChoice(phone: string): Promise<PendingChoice | null> {
-  const [vehicleConfirm, alternativeOffer, options, stockUnavailableOffer, waitlistOffer, restockOffer] = await Promise.all([
+  const [vehicleConfirm, alternativeOffer, options, stockUnavailableOffer, waitlistOffer, restockOffer, serviceOffer] = await Promise.all([
     sessionService.getPendingVehicleConfirm(phone),
     sessionService.getPendingAlternativeOffer(phone),
     sessionService.getPendingOptions(phone),
     sessionService.getPendingStockUnavailableOffer(phone),
     sessionService.getPendingWaitlistOffer(phone),
     sessionService.getPendingRestockOrderOffer(phone),
+    sessionService.getPendingServiceOffer(phone),
   ]);
   if (vehicleConfirm) {
     return {
       kind: 'vehicle_confirm',
       offer: vehicleConfirm,
       description: `vehicle_confirm: vehicle read from their document photo (${vehicleConfirm.description}), already saved; Sim/Não buttons already sent`,
+    };
+  }
+  // The per-part installation service question (stock already confirmed).
+  if (serviceOffer?.queue.length) {
+    const current = serviceOffer.queue[0];
+    const list = current.services.map((s, i) => `${i + 1}. ${s.name} (${s.price} AOA)`).join('; ');
+    return {
+      kind: 'service_pick',
+      offer: serviceOffer,
+      description: `service_pick for order ${serviceOffer.orderNumber}: installation for ${current.productName} — ${list}; or part only (buttons/list already sent)`,
     };
   }
   // The list's options expire with the offer; without them a pick can't be resolved.
@@ -632,6 +646,14 @@ async function answerPendingChoice(
     case 'restock_reorder':
       if (choice === 'option') return false;
       return productService.processRestockOrderChoice(phone, choice, pending.offer);
+    case 'service_pick': {
+      const services = pending.offer.queue[0]?.services ?? [];
+      if (choice === 'no') return applyServiceChoice(phone, null);
+      const index = choice === 'yes' && services.length === 1 ? 0 : (optionNumber ?? 0) - 1;
+      const service = services[index];
+      if (!service) return false;
+      return applyServiceChoice(phone, service.id);
+    }
   }
 }
 
@@ -657,11 +679,13 @@ const STATE_ALLOWED_TOOLS: Record<ConversationState, Set<string>> = {
     'save_customer_profile',
     'identify_vehicle_by_vin',
     'save_vehicle_manual',
+    'edit_vehicle',
   ]),
   SEARCHING: new Set([
     'save_customer_profile',
     'identify_vehicle_by_vin',
     'save_vehicle_manual',
+    'edit_vehicle',
     'search_catalog',
     'search_services',
     'start_basket',
@@ -669,6 +693,7 @@ const STATE_ALLOWED_TOOLS: Record<ConversationState, Set<string>> = {
     'submit_supplier_inquiry',
   ]),
   SELECTING: new Set([
+    'edit_vehicle',
     'search_catalog',
     'search_services',
     'start_basket',
@@ -698,19 +723,32 @@ const STATE_ALLOWED_TOOLS: Record<ConversationState, Set<string>> = {
     // the state becomes SELECTING, where create_order is offered.
     'identify_vehicle_by_vin',
     'save_vehicle_manual',
+    'edit_vehicle',
     'search_catalog',
     'search_services',
     'start_basket',
     'join_waitlist',
     'submit_supplier_inquiry',
   ]),
-  VERIFYING: new Set([]),
+  // A new purchase may start while the team verifies this payment; after the
+  // search the state becomes SELECTING, where create_order is offered.
+  VERIFYING: new Set([
+    'identify_vehicle_by_vin',
+    'save_vehicle_manual',
+    'edit_vehicle',
+    'search_catalog',
+    'search_services',
+    'start_basket',
+    'join_waitlist',
+    'submit_supplier_inquiry',
+  ]),
   CONFIRMED: new Set([
     'search_catalog',
     'search_services',
     'start_basket',
     'identify_vehicle_by_vin',
     'save_vehicle_manual',
+    'edit_vehicle',
   ]),
   WAITLISTED: new Set([
     'search_catalog',
@@ -718,6 +756,7 @@ const STATE_ALLOWED_TOOLS: Record<ConversationState, Set<string>> = {
     'start_basket',
     'identify_vehicle_by_vin',
     'save_vehicle_manual',
+    'edit_vehicle',
   ]),
 };
 
@@ -739,91 +778,20 @@ function getToolsForState(state: ConversationState, hasPendingChoice: boolean): 
 }
 
 /**
- * Adds `services_available` (active services covering the product's
- * service_category) to each search result, so the agent knows when an
- * installation service can be offered before create_order. One lookup per
- * distinct category.
+ * start_basket's part names, however the model sent them: an array, a JSON
+ * array in a string ("[\"oil filter\", \"brake pads\"]"), or a comma list.
  */
-async function withServiceCounts<T extends { service_category?: string | null }>(
-  offers: T[]
-): Promise<Array<T & { services_available: number }>> {
-  const categories = [...new Set(offers.map((o) => o.service_category).filter((c): c is string => !!c))];
-  const counts = new Map<string, number>();
-  await Promise.all(
-    categories.map(async (c) => counts.set(c, (await getMatchingServicesByCategory(c)).length))
-  );
-  return offers.map((o) => ({
-    ...o,
-    services_available: o.service_category ? counts.get(o.service_category) ?? 0 : 0,
-  }));
-}
-
-/**
- * For offers about to be ordered, lists the active services that cover each
- * one's service_category (up to 3 cheapest per offer) as a SYSTEM NOTE that
- * tells Claude to offer them once before create_order. Returns null when no
- * offer has a matching service, so the order goes ahead as before.
- */
-async function buildServiceOfferNote(offerIds: number[]): Promise<string | null> {
-  const lines: string[] = [];
-  for (const offerId of [...new Set(offerIds)]) {
-    const product = await getProductById(offerId);
-    if (!product?.service_category) continue;
-    const services = (await getMatchingServicesByCategory(product.service_category)).slice(0, 3);
-    for (const s of services) {
-      lines.push(
-        `offer ${offerId} (${product.name}) → service_id ${s.id}: ${s.service_name}, ${Number(s.service_base_price)} AOA`
-      );
+function toPartList(raw: unknown): string[] {
+  let value = raw;
+  if (typeof value === 'string') {
+    const text = value.trim();
+    try {
+      value = text.startsWith('[') ? JSON.parse(text) : text.split(/\s*(?:,|;|\band\b|\be\b)\s*/i);
+    } catch {
+      value = text.split(/\s*[,;]\s*/);
     }
   }
-  if (!lines.length) return null;
-  return (
-    `\n[SYSTEM NOTE — not from the customer: optional installation services exist for the chosen part(s):\n${lines.join('\n')}\n` +
-    `Before create_order, offer them ONCE (rule 6a). Do NOT add a service the customer has not accepted.]`
-  );
-}
-
-/** `error` is set when the services are invalid; the order must not be created then. */
-type AcceptedServices = { byOffer: Map<number, OrderServiceSnapshot>; error?: string };
-
-/**
- * Validates create_order's `services` ({ offer_id, service_id }[]) against
- * the order's products and snapshots each accepted service's name and base
- * price. Each service must exist, be active and cover the product's
- * service_category; one service per offer. Prices always come from the DB,
- * never from the model.
- */
-async function resolveAcceptedServices(raw: unknown, products: Product[]): Promise<AcceptedServices> {
-  const byOffer = new Map<number, OrderServiceSnapshot>();
-  if (raw == null) return { byOffer };
-  if (!Array.isArray(raw)) return { byOffer, error: 'services must be an array of { offer_id, service_id }.' };
-
-  for (const entry of raw) {
-    const offerId = Number((entry as any)?.offer_id);
-    const serviceId = Number((entry as any)?.service_id);
-    if (!Number.isInteger(offerId) || !Number.isInteger(serviceId)) {
-      return { byOffer, error: 'Each service needs a numeric offer_id and service_id.' };
-    }
-    const product = products.find((p) => p.id === offerId);
-    if (!product) {
-      return { byOffer, error: `Service ${serviceId} is attached to offer ${offerId}, which is not in this order.` };
-    }
-    if (byOffer.has(offerId)) {
-      return { byOffer, error: `Offer ${offerId} already has a service; attach at most one service per item.` };
-    }
-    const service = await getServiceById(serviceId);
-    if (!service || !service.active) {
-      return { byOffer, error: `Service ${serviceId} not found or inactive. Use a service_id from search_services.` };
-    }
-    if (!serviceCoversCategory(service.service_category, product.service_category ?? '')) {
-      return {
-        byOffer,
-        error: `Service "${service.service_name}" (${service.service_category}) does not apply to "${product.name}" (${product.service_category ?? 'no category'}). Call search_services with the product's service_category.`,
-      };
-    }
-    byOffer.set(offerId, { name: service.service_name, price: Number(service.service_base_price) });
-  }
-  return { byOffer };
+  return Array.isArray(value) ? value.map((p) => String(p ?? '').trim()).filter(Boolean) : [];
 }
 
 /** Deletes the last search's offers and out-of-stock match (and the offers' timestamp). */
@@ -876,6 +844,12 @@ function deriveConversationState(params: {
       case 'awaiting_stock_confirmation':
         return 'AWAITING_STOCK';
       case 'stock_unavailable':
+        // Terminal: once the customer has searched again or started a basket,
+        // the closed order no longer holds the conversation (same rule as an
+        // unpaid order below). They may even order the same part again once
+        // it is back in stock.
+        if (params.hasRecentOffers || hasActiveBasket(params.pendingBasket)) return 'SELECTING';
+        return 'UNAVAILABLE';
       case 'awaiting_alternative_resolution':
         return 'UNAVAILABLE';
       case 'awaiting_customer_details':
@@ -891,6 +865,9 @@ function deriveConversationState(params: {
       case 'awaiting_proof_verification':
       case 'payment_proof_received':
       case 'awaiting_agent_confirmation':
+        // Paid, waiting on the team: like an unpaid order, it never blocks a
+        // new purchase once the customer has searched again or has a basket.
+        if (params.hasRecentOffers || hasActiveBasket(params.pendingBasket)) return 'SELECTING';
         return 'VERIFYING';
       default:
         break;
@@ -1266,6 +1243,28 @@ function internalTagError(body: string): string | null {
   return null;
 }
 
+/**
+ * Validates a vehicle's make/model/year/engine number for save_vehicle_manual
+ * and edit_vehicle. Returns the reason it is invalid, or null when it is fine.
+ * A vehicle our catalog sells parts for is valid by definition; only unknown
+ * ones go through the AI plausibility check.
+ */
+async function checkVehicleDetails(make: string, model: string, year: string, engineNumber: string | null): Promise<string | null> {
+  if (!validationService.isPlausibleYear(year)) return `Implausible vehicle year: ${year}.`;
+  if (engineNumber && !validationService.isPlausibleEngineNumber(engineNumber)) {
+    return `Invalid engine number format: ${engineNumber}.`;
+  }
+  const [makeCheck, modelCheck] = (await isCatalogVehicle(make, model))
+    ? [{ valid: true, reason: undefined }, { valid: true, reason: undefined }]
+    : await Promise.all([
+        validationService.validateFreeText('vehicleMake', make),
+        validationService.validateFreeText('vehicleModel', model, make),
+      ]);
+  if (!makeCheck.valid) return makeCheck.reason || 'Invalid vehicle make.';
+  if (!modelCheck.valid) return modelCheck.reason || 'Invalid vehicle model.';
+  return null;
+}
+
 const OUT_OF_STOCK_TEXT =
   /(out of stock|not in stock|no [^.?!]{0,60} in stock|not available|sem stock|fora de stock|esgotad|indispon[ií]ve|não temos [^.?!]{0,60}stock|nao temos [^.?!]{0,60}stock)/i;
 const OUT_OF_STOCK_BUTTON_IDS = new Set(['switch_part_type', 'check_suppliers', 'join_waitlist']);
@@ -1633,29 +1632,19 @@ async function executeTool(
     }
 
     case 'save_vehicle_manual': {
-      const make = String(input.make || '').trim();
-      const model = String(input.model || '').trim();
-      const year = String(input.year || '').trim();
+      // The model sometimes prefixes the keys (vehicle_make…), as in search_catalog.
+      const make = String(input.make || input.vehicle_make || '').trim();
+      const model = String(input.model || input.vehicle_model || '').trim();
+      const year = String(input.year || input.vehicle_year || '').trim();
       const engineNumber = input.engine_number ? String(input.engine_number).trim() : null;
 
-      if (!validationService.isPlausibleYear(year)) {
-        return { ok: false, error: `Implausible vehicle year: ${year}` };
+      const invalid = await checkVehicleDetails(make, model, year, engineNumber);
+      if (invalid) {
+        return {
+          ok: false,
+          error: `${invalid} The vehicle was NOT saved: tell the customer, ask them to confirm or correct it, and do NOT search parts until a vehicle is saved.`,
+        };
       }
-      if (engineNumber && !validationService.isPlausibleEngineNumber(engineNumber)) {
-        return { ok: false, error: `Invalid engine number format: ${engineNumber}` };
-      }
-      // A vehicle our catalog sells parts for is valid by definition; only
-      // unknown ones go through the AI plausibility check.
-      const [makeCheck, modelCheck] = (await isCatalogVehicle(make, model))
-        ? [{ valid: true }, { valid: true }]
-        : await Promise.all([
-            validationService.validateFreeText('vehicleMake', make),
-            validationService.validateFreeText('vehicleModel', model, make),
-          ]);
-      const notSaved =
-        ' The vehicle was NOT saved: tell the customer, ask them to confirm or correct it, and do NOT search parts until a vehicle is saved.';
-      if (!makeCheck.valid) return { ok: false, error: (makeCheck.reason || 'Invalid vehicle make.') + notSaved };
-      if (!modelCheck.valid) return { ok: false, error: (modelCheck.reason || 'Invalid vehicle model.') + notSaved };
 
       // Same car already on file (e.g. the model called this twice): keep the one row.
       const same = (x: unknown, y: string) => String(x ?? '').trim().toLowerCase() === y.toLowerCase();
@@ -1671,6 +1660,66 @@ async function executeTool(
         engine_number: engineNumber,
       });
       return { ok: true, saved: { make, model, year, engine_number: engineNumber } };
+    }
+
+    case 'edit_vehicle': {
+      const vehicleId = Number(input.vehicle_id);
+      const vehicles = await getCustomerVehicles(phone);
+      const vehicle = vehicles.find((v) => v.id === vehicleId);
+      if (!vehicle) {
+        const onFile = vehicles.map((v) => `${v.id} = ${v.make} ${v.model} ${v.year}`).join('; ');
+        return { ok: false, error: `No vehicle ${input.vehicle_id} on file for this customer. Vehicles on file: ${onFile || 'none'}.` };
+      }
+      const label = `${vehicle.make} ${vehicle.model} ${vehicle.year}`;
+
+      if (input.action === 'remove') {
+        await deleteVehicle(phone, vehicle.id);
+        return {
+          ok: true,
+          removed: label,
+          vehiclesLeft: vehicles.length - 1,
+          next: vehicles.length > 1 ? 'Confirm the removal.' : 'Confirm the removal; they have no vehicle now, so ask for one before searching parts.',
+        };
+      }
+      if (input.action !== 'update') return { ok: false, error: 'action must be "update" or "remove".' };
+
+      // A field left out keeps its saved value; an empty string clears the optional ones.
+      const pick = (value: unknown, current: string | null): string | null =>
+        value === undefined || value === null ? current : String(value).trim() || null;
+      const make = pick(input.make, vehicle.make) ?? '';
+      const model = pick(input.model, vehicle.model) ?? '';
+      const year = pick(input.year, vehicle.year) ?? '';
+      const engineNumber = pick(input.engine_number, vehicle.engine_number);
+      const licensePlate = pick(input.license_plate, vehicle.license_plate)?.toUpperCase() ?? null;
+
+      const same = (a: string | null, b: string | null) => (a ?? '').trim().toLowerCase() === (b ?? '').trim().toLowerCase();
+      const identityChanged = !same(make, vehicle.make) || !same(model, vehicle.model) || !same(year, vehicle.year);
+      if (!identityChanged && same(engineNumber, vehicle.engine_number) && same(licensePlate, vehicle.license_plate)) {
+        return { ok: true, unchanged: true, vehicle: label };
+      }
+
+      const invalid = await checkVehicleDetails(make, model, year, engineNumber);
+      if (invalid) return { ok: false, error: `${invalid} The vehicle was NOT changed: ask the customer to confirm or correct it.` };
+      if (licensePlate && !validationService.isPlausibleLicensePlate(licensePlate)) {
+        return { ok: false, error: `Invalid license plate format: ${licensePlate}. The vehicle was NOT changed.` };
+      }
+
+      const clearVin = identityChanged && !!vehicle.vin;
+      await updateVehicleDetails(phone, vehicle.id, {
+        make,
+        model,
+        year,
+        engine_number: engineNumber,
+        license_plate: licensePlate,
+        clearVin,
+      });
+      return {
+        ok: true,
+        updated: { id: vehicle.id, make, model, year, engine_number: engineNumber, license_plate: licensePlate },
+        previous: label,
+        ...(clearVin ? { vinCleared: true } : {}),
+        next: 'Confirm the change. If they were looking for a part, search again with the corrected vehicle.',
+      };
     }
 
     case 'search_catalog': {
@@ -1749,7 +1798,7 @@ async function executeTool(
         return {
           inStockCount: mapped.length,
           // Claude gets photo_count, not the URL list (that stays in the offer cache).
-          products: (await withServiceCounts(mapped)).map(({ image_urls, ...o }) => ({
+          products: mapped.map(({ image_urls, ...o }) => ({
             ...o,
             photo_count: image_urls.length,
           })),
@@ -1799,9 +1848,7 @@ async function executeTool(
     }
 
     case 'start_basket': {
-      const parts = Array.isArray(input.parts)
-        ? input.parts.map((p: any) => String(p || '').trim()).filter(Boolean)
-        : [];
+      const parts = toPartList(input.parts ?? input.part_names);
       if (parts.length < 2) {
         return { ok: false, error: 'At least 2 parts are required to start a multi-product basket.' };
       }
@@ -1902,21 +1949,18 @@ async function executeTool(
         products.push(p);
       }
 
-      const accepted = await resolveAcceptedServices(input.services, products);
-      if (accepted.error) return { ok: false, error: accepted.error };
-
       const orderNumber = await generateOrderNumber();
       const partType = normalizePartType(input.part_type) ?? basket?.part_type ?? null;
       const searchQuery = input.search_query ? String(input.search_query) : null;
 
       if (products.length === 1) {
-        await createOrder(orderNumber, phone, products[0], partType, searchQuery, accepted.byOffer.get(products[0].id!) ?? null);
+        await createOrder(orderNumber, phone, products[0], partType, searchQuery, null);
       } else {
         const drafts: MultiItemDraft[] = products.map((p) => {
           const matchedBasketItem = basket?.selected_items.find((i) => i.offer_id === p.id);
           return {
             product: p,
-            service: accepted.byOffer.get(p.id!) ?? null,
+            service: null,
             query: matchedBasketItem?.part ?? searchQuery ?? p.name,
           };
         });
@@ -1987,7 +2031,7 @@ async function executeTool(
       if (!waitlisted) {
         return { ok: false, error: 'No out-of-stock offer to waitlist. Search the part first; pass outOfStockMatch.id as product_id.' };
       }
-      await addToProductWaitlist(productId, phone);
+      await addToWaitlist(productId, phone);
       const basket = await skipBasketPartFor(phone, query || waitlisted?.name || '');
       return { ok: true, productId, ...(basket ? { basket } : {}) };
     }
@@ -2001,6 +2045,13 @@ async function executeTool(
       }
       if (order.status === 'awaiting_stock_confirmation') {
         return { ok: false, error: 'Order is still awaiting admin stock confirmation. Do not send proforma or payment options yet.' };
+      }
+      const serviceQuestion = await sessionService.getPendingServiceOffer(phone);
+      if (serviceQuestion?.orderNumber === orderNumber && serviceQuestion.queue.length) {
+        return {
+          ok: false,
+          error: `The installation service question for ${serviceQuestion.queue[0].productName} is still open. Ask the customer to answer it first (pending_choice service_pick).`,
+        };
       }
       // The proforma prints the customer's saved details, so they must be complete.
       const profile = await getCustomerByPhone(phone);
@@ -2138,32 +2189,20 @@ export async function handleInboundWithSalesAgent(
   try {
     // A tapped product inside a basket is unambiguous, so code records it
     // before Claude runs (Claude kept filing picks under the wrong part or
-    // not at all) and tells Claude the result. When the pick completes what
-    // will be ordered (a single product, or the basket's last part), the
-    // matching installation services are listed too, since Claude cannot see
-    // the earlier search results on this turn.
+    // not at all) and tells Claude the result. Installation services are not
+    // offered here: the system asks per part once stock is confirmed.
     const pickedOffer = userContent.match(/^\[SELECTED_OFFER_ID: (\d+)\]/);
     if (pickedOffer) {
-      // Offers that are about to become an order on this turn, if any.
-      let orderReadyIds: number[] = [];
       const basket = await getJSON<PendingBasket>(`ai_basket:${phone}`);
       if (basket) {
         const pick = await recordBasketPick(phone, Number(pickedOffer[1]));
         logger.info(`[BASKET] ${phone} tap offer ${pickedOffer[1]} → ${JSON.stringify(pick).slice(0, 300)}`);
         if (pick.ok) {
-          if (pick.readyToOrder) {
-            const updated = await getJSON<PendingBasket>(`ai_basket:${phone}`);
-            orderReadyIds = updated?.selected_items.map((i) => i.offer_id) ?? [];
-          }
           userContent +=
             `\n[SYSTEM NOTE — not from the customer: this pick is already recorded in the basket: ${JSON.stringify(pick)}. ` +
             `Do NOT call basket_select_item for it. ${pick.readyToOrder ? 'Every part is resolved: create_order is next.' : 'Continue with nextPart.'}]`;
         }
-      } else {
-        orderReadyIds = [Number(pickedOffer[1])];
       }
-      const serviceNote = orderReadyIds.length ? await buildServiceOfferNote(orderReadyIds) : null;
-      if (serviceNote) userContent += serviceNote;
     }
 
     // A "📷 Mais fotos" tap is unambiguous too: code sends the extra photos
@@ -2383,12 +2422,18 @@ export async function handleInboundWithSalesAgent(
       if (replyText) {
         const hasFakeBrackets = /\[[^\]]+[|/][^\]]+\]/.test(replyText) || internalTagError(replyText) !== null;
         const hasUnsearchedOutOfStock = !state.searchedThisTurn && OUT_OF_STOCK_TEXT.test(replyText);
+        // Only a false claim that an order exists, while the customer is still
+        // choosing. Words like "payment method" or "individual or company" are
+        // fine in an explanation ("how does it work?") and must not trip this.
         const hasFakeOrder =
           !state.orderCreated &&
-          /\b(creating your order|confirming stock|order has been created|individual.*company|payment method)\b/i.test(
+          (activeState === 'SEARCHING' || activeState === 'SELECTING') &&
+          /\b(creating your order|placing (the|your) order|order has been created|your order (is|was|has been) (created|placed)|a criar (o teu|a tua) (pedido|encomenda)|(pedido|encomenda) (foi )?criad[oa])\b/i.test(
             replyText
           );
         if ((hasFakeBrackets || hasFakeOrder || hasUnsearchedOutOfStock) && round < MAX_ROUNDS - 1) {
+          const reason = hasUnsearchedOutOfStock ? 'out-of-stock without search' : hasFakeOrder ? 'fake order claim' : 'markers or internal tags';
+          logger.info(`[AGENT CORRECTION] ${phone} round=${round} reason=${reason} text="${replyText.slice(0, 160)}"`);
           messages.push(
             { role: 'assistant', content: response.content },
             {

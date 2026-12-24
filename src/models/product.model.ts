@@ -150,6 +150,41 @@ function vehicleYearMatches(yearStart: number | null | undefined, yearEnd: numbe
   return true;
 }
 
+/** Lower-cases, strips accents and collapses whitespace, for phrase comparison. */
+function normalizePhrase(text: string | null | undefined): string {
+  return (text ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * True when a row names exactly the searched part: the phrase appears in the
+ * product name, or equals one whole synonym entry. Full-text search alone
+ * matches every word anywhere, so "air filter" also hits the cabin filter
+ * through its "cabin air filter" synonym; this tells the two apart.
+ */
+function namesSearchedPart(row: { name?: string; search_synonyms?: string | null }, part: string): boolean {
+  const phrase = normalizePhrase(part);
+  if (!phrase) return false;
+  if (normalizePhrase(row.name).includes(phrase)) return true;
+  return (row.search_synonyms ?? '')
+    .split(/[,;]/)
+    .some((synonym) => normalizePhrase(synonym) === phrase);
+}
+
+/**
+ * Keeps only the rows that name the searched part exactly, when there is at
+ * least one; otherwise returns every row unchanged, so a looser query
+ * ("air filter for my car") still finds something.
+ */
+function preferExactPartMatches<T extends { name?: string; search_synonyms?: string | null }>(rows: T[], part: string): T[] {
+  const exact = rows.filter((row) => namesSearchedPart(row, part));
+  return exact.length ? exact : rows;
+}
+
 export interface SearchVehicle {
   make: string;
   model: string;
@@ -193,6 +228,7 @@ export async function searchProductsInInventory({
   subcategory,
   productType,
   matchMode = 'all',
+  exactOnly = false,
 }: {
   part: string;
   vehicle?: SearchVehicle | null;
@@ -215,6 +251,10 @@ export async function searchProductsInInventory({
   // with the new CSV column) still matches regardless of the customer's
   // choice, so search never silently goes empty for un-backfilled catalog data.
   productType?: string | null;
+  // Keep only rows that name the searched part (no fallback to looser
+  // matches). Used for alternatives, which must be the same part the
+  // customer asked for: an "air filter" never gets a cabin or oil filter.
+  exactOnly?: boolean;
 }): Promise<Product[]> {
   const { rows } = await db.query(
     `
@@ -232,6 +272,7 @@ export async function searchProductsInInventory({
       ps.supplier_id,
       s.name AS supplier,
       s.rating AS supplier_rating,
+      p.synonyms AS search_synonyms,
       vf.fits AS vehicle_fits
     FROM products p
     JOIN product_suppliers ps ON ps.product_id = p.id
@@ -258,26 +299,20 @@ export async function searchProductsInInventory({
     [part, excludeProductIds?.length ? excludeProductIds : null, subcategory ?? null, productType ?? null, vehicle?.make ?? null]
   );
 
-  const compatible = vehicle
+  const fitting = vehicle
     ? rows.filter((p: any) => anyFitMatches(p.vehicle_fits, vehicle))
     : rows;
+  // The alternative flows ('any') search on a full product name, where an
+  // exact-phrase match is not expected; only a customer's phrase is narrowed.
+  const compatible = exactOnly
+    ? fitting.filter((row: any) => namesSearchedPart(row, part))
+    : matchMode === 'all'
+      ? preferExactPartMatches(fitting, part)
+      : fitting;
 
-  const results = compatible.slice(0, 3).map(({ vehicle_fits, ...p }: any) => p as Product);
+  const results = compatible.slice(0, 3).map(({ vehicle_fits, search_synonyms: _synonyms, ...p }: any) => p as Product);
   logger.debug(`[PRODUCT SEARCH] query="${part}" match=${matchMode} vehicle=${vehicle ? `${vehicle.make} ${vehicle.model} ${vehicle.year}` : 'none'} candidates=${rows.length} compatible=${compatible.length} returned=${results.length}`);
   return results;
-}
-
-/**
- * Inserts a `waitlist_requests` row linking a customer to an out-of-stock
- * offer, so they can be notified on restock. No-ops if already waitlisted for that offer.
- */
-export async function addToProductWaitlist(productId: number, phone: string): Promise<void> {
-  await db.query(
-    `INSERT INTO waitlist_requests (product_id, customer_phone)
-     VALUES ($1, $2)
-     ON CONFLICT (product_id, customer_phone) DO NOTHING`,
-    [productId, phone]
-  );
 }
 
 /**
@@ -486,7 +521,7 @@ export async function findZeroQuantityProductMatch({
   productType?: string | null;
 }): Promise<{ id: number; name: string } | null> {
   const { rows } = await db.query(
-    `SELECT ps.id, p.name, vf.fits AS vehicle_fits
+    `SELECT ps.id, p.name, p.synonyms AS search_synonyms, vf.fits AS vehicle_fits
      FROM product_suppliers ps
      JOIN products p ON p.id = ps.product_id
      ${VEHICLE_FITS_LATERAL}
@@ -500,9 +535,10 @@ export async function findZeroQuantityProductMatch({
     [part, productType ?? null, vehicle?.make ?? null]
   );
 
-  const match = vehicle
-    ? rows.find((p: any) => anyFitMatches(p.vehicle_fits, vehicle))
-    : rows[0];
+  const fitting = vehicle
+    ? rows.filter((p: any) => anyFitMatches(p.vehicle_fits, vehicle))
+    : rows;
+  const match = preferExactPartMatches(fitting, part)[0];
   logger.debug(`[PRODUCT SEARCH] out-of-stock query="${part}" vehicle=${vehicle ? `${vehicle.make} ${vehicle.model} ${vehicle.year}` : 'none'} candidates=${rows.length} match=${match ? match.name : 'none'}`);
   return match ? { id: match.id, name: match.name } : null;
 }

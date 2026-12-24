@@ -4,6 +4,7 @@ import * as customerService from '../services/customer.service.js';
 import { getCustomerByPhone } from '../models/customer.model.js';
 import * as vehicleService from '../services/vehicle.service.js';
 import * as productService from '../services/product.service.js';
+import * as serviceOfferService from '../services/serviceOffer.service.js';
 import * as orderProfileService from '../services/orderProfile.service.js';
 import * as orderStatusService from '../services/orderStatus.service.js';
 import * as paymentService from '../services/payment.service.js';
@@ -178,6 +179,32 @@ async function processMessageFlow(
 
   if (buttonReplyId?.startsWith('order_status_')) {
     await orderStatusService.processOrderStatusButton(phone, buttonReplyId);
+    return;
+  }
+
+  // Restock notification buttons: order now / not now, handled in code.
+  if (buttonReplyId && (await productService.handleRestockButton(phone, buttonReplyId))) {
+    return;
+  }
+
+  // Taps on the lists/buttons the system sent for an existing order
+  // (alternatives list, alternatives-or-waitlist, waitlist opt-in): handled in code.
+  const choiceTapId = listReplyId || buttonReplyId;
+  if (choiceTapId && (await productService.handleOrderChoiceTap(phone, choiceTapId, customer.name))) {
+    return;
+  }
+
+  // Installation service question for one part (after stock is confirmed): handled in code.
+  if (choiceTapId && (await serviceOfferService.handleServiceTap(phone, choiceTapId))) {
+    return;
+  }
+
+  // "✅ Yes, use this" on the saved delivery details → summary, proforma and
+  // payment question straight away; then the payment-method buttons. Both in code.
+  if (buttonReplyId === 'order_profile_use_saved' && (await productService.handleUseSavedProfileTap(phone))) {
+    return;
+  }
+  if (buttonReplyId && (await paymentService.handlePaymentMethodTap(phone, buttonReplyId))) {
     return;
   }
 

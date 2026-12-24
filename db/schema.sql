@@ -690,6 +690,15 @@ CREATE TABLE IF NOT EXISTS waitlist_requests (
 CREATE INDEX IF NOT EXISTS idx_waitlist_requests_product ON waitlist_requests (product_id);
 CREATE INDEX IF NOT EXISTS idx_waitlist_requests_notified ON waitlist_requests (notified_at);
 
+-- Added 2026-12-24 for the admin Waitlist page. status: 'waiting' (not yet
+-- notified) -> 'notified' (restock message sent) -> 'ordered' | 'declined'
+-- (the customer's answer to that message). responded_at stamps the answer.
+-- Requests never expire. Backfill is a no-op once every notified row is marked.
+ALTER TABLE waitlist_requests ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'waiting';
+ALTER TABLE waitlist_requests ADD COLUMN IF NOT EXISTS responded_at TIMESTAMPTZ;
+UPDATE waitlist_requests SET status = 'notified' WHERE status = 'waiting' AND notified_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_waitlist_requests_status ON waitlist_requests (status);
+
 -- Retarget waitlist_requests.product_id's FK from products(id) to
 -- product_suppliers(id) on an existing database — see the column comment
 -- above.
@@ -715,7 +724,7 @@ END $$;
 -- ============================================================
 CREATE TABLE IF NOT EXISTS admin_alerts (
   id            SERIAL PRIMARY KEY,
-  type          TEXT NOT NULL,              -- 'payment_proof' | 'in_person_payment' | 'order_status_request' | 'supplier_inquiry'
+  type          TEXT NOT NULL,              -- 'payment_proof' | 'in_person_payment' | 'order_status_request' | 'supplier_inquiry' | 'ai_budget_alert'
   order_number  TEXT REFERENCES orders(number), -- NULL for 'supplier_inquiry' (no order exists yet)
   message       TEXT NOT NULL,
   read_at       TIMESTAMPTZ,
