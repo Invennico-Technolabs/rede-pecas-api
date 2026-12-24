@@ -554,13 +554,12 @@ function buildAlternativeListRows(options: Product[], skipLabel: string): { id: 
 }
 
 /**
- * Finds in-stock alternatives for a product admin marked unavailable. Re-runs
- * the customer's own search phrase first (same all-words search they got
- * originally, minus every excluded product), so the options match what they
- * asked for. Falls back to an any-word match on the rejected product's name
- * within its own subcategory — otherwise one common word in its name could
- * surface a completely unrelated part — when there's no saved phrase (orders
- * placed before it was stored, restock re-orders) or it finds nothing.
+ * Finds in-stock alternatives for a product admin marked unavailable. With
+ * the customer's own search phrase, only products that name that same part
+ * (minus every excluded product) — an empty result means no alternative.
+ * Without a saved phrase (orders placed before it was stored, restock
+ * re-orders), an any-word match on the rejected product's name within its
+ * own subcategory, so one common word can't surface an unrelated part.
  */
 async function searchAlternativeProducts(
   phone: string,
@@ -568,14 +567,17 @@ async function searchAlternativeProducts(
 ): Promise<Product[]> {
   const vehicle = await resolveSearchVehicle(phone);
 
+  // With the customer's own phrase, alternatives must name that same part
+  // (an "air filter" never gets a cabin or oil filter). Nothing found means
+  // no alternative: the caller offers the waitlist or skips the item.
   if (opts.searchQuery) {
-    const byQuery = await searchProductsInInventory({
+    return searchProductsInInventory({
       part: opts.searchQuery,
       vehicle,
       excludeProductIds: opts.excludeProductIds,
       productType: opts.partType,
+      exactOnly: true,
     });
-    if (byQuery.length) return byQuery;
   }
 
   const rejectedProduct = await getProductByIdAnyStatus(opts.rejectedProductId);

@@ -228,6 +228,7 @@ export async function searchProductsInInventory({
   subcategory,
   productType,
   matchMode = 'all',
+  exactOnly = false,
 }: {
   part: string;
   vehicle?: SearchVehicle | null;
@@ -250,6 +251,10 @@ export async function searchProductsInInventory({
   // with the new CSV column) still matches regardless of the customer's
   // choice, so search never silently goes empty for un-backfilled catalog data.
   productType?: string | null;
+  // Keep only rows that name the searched part (no fallback to looser
+  // matches). Used for alternatives, which must be the same part the
+  // customer asked for: an "air filter" never gets a cabin or oil filter.
+  exactOnly?: boolean;
 }): Promise<Product[]> {
   const { rows } = await db.query(
     `
@@ -299,7 +304,11 @@ export async function searchProductsInInventory({
     : rows;
   // The alternative flows ('any') search on a full product name, where an
   // exact-phrase match is not expected; only a customer's phrase is narrowed.
-  const compatible = matchMode === 'all' ? preferExactPartMatches(fitting, part) : fitting;
+  const compatible = exactOnly
+    ? fitting.filter((row: any) => namesSearchedPart(row, part))
+    : matchMode === 'all'
+      ? preferExactPartMatches(fitting, part)
+      : fitting;
 
   const results = compatible.slice(0, 3).map(({ vehicle_fits, search_synonyms: _synonyms, ...p }: any) => p as Product);
   logger.debug(`[PRODUCT SEARCH] query="${part}" match=${matchMode} vehicle=${vehicle ? `${vehicle.make} ${vehicle.model} ${vehicle.year}` : 'none'} candidates=${rows.length} compatible=${compatible.length} returned=${results.length}`);
