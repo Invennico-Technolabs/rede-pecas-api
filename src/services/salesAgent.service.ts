@@ -3,7 +3,7 @@ import { config } from '../config/config.js';
 import { logger } from '../config/logger.js';
 import { db } from '../config/db.js';
 import { getCustomerByPhone, updateCustomer } from '../models/customer.model.js';
-import { deleteVehicle, getCustomerVehicles, saveVehicleSession } from '../models/vehicle.model.js';
+import { deleteVehicle, getCustomerVehicles, saveVehicleSession, updateVehicleDetails } from '../models/vehicle.model.js';
 import {
   findZeroQuantityProductMatch,
   addToProductWaitlist,
@@ -113,6 +113,7 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
      * If they already gave a 17-char VIN or make/model/year in their message (e.g. "water pump for 2018 Land Cruiser"), immediately call identify_vehicle_by_vin or save_vehicle_manual (checking for inconsistencies or implausible years and asking to confirm if conflicting), then continue straight to Part Type.
      * Otherwise, send reply_buttons with 3 options: VIN (id: vid_vin), Photo of Livrete (id: vid_doc), Manual entry (id: vid_manual).
    - If the customer has 2+ vehicles and hasn't specified which one, ask using reply_list.
+   - If the customer says a saved vehicle is wrong or has changed ("it's a 2016, not 2015", "wrong model", "I sold the Corolla"), call edit_vehicle on that vehicle_id (update or remove) — never save_vehicle_manual, which would add a second car.
 4. Part Type & Catalog Search:
    - SMART EXTRACTION: If the customer already sent their name, vehicle, part type, and/or part(s) in one sentence, save all provided data immediately and skip straight to the next missing step.
    - BEFORE calling search_catalog, ALWAYS ask the customer for Part Type using reply_list (NEVER reply_buttons!) with all 5 options: OEM, Aftermarket, New, Second Hand, and Any — UNLESS the customer already specified one in their message.
@@ -315,6 +316,26 @@ const TOOLS: Anthropic.Tool[] = [
         engine_number: { type: 'string' },
       },
       required: ['make', 'model', 'year'],
+    },
+  },
+  {
+    name: 'edit_vehicle',
+    description:
+      'Corrects or removes a vehicle ALREADY on file (vehicle_id from LIVE_STATE_SNAPSHOT vehicles). Use when the customer says a saved vehicle is wrong, changed, or should be removed — never save_vehicle_manual for that (it would add a second car). ' +
+      'action "update": pass only the fields to change; the rest are kept, and the result is validated like save_vehicle_manual. Send an empty string to clear engine_number or license_plate. ' +
+      'action "remove": deletes that vehicle. If the customer has 2+ vehicles and it is unclear which one, ask first with reply_list.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        vehicle_id: { type: 'integer' },
+        action: { type: 'string', enum: ['update', 'remove'] },
+        make: { type: 'string' },
+        model: { type: 'string' },
+        year: { type: 'string' },
+        engine_number: { type: 'string' },
+        license_plate: { type: 'string' },
+      },
+      required: ['vehicle_id', 'action'],
     },
   },
   {
@@ -657,11 +678,13 @@ const STATE_ALLOWED_TOOLS: Record<ConversationState, Set<string>> = {
     'save_customer_profile',
     'identify_vehicle_by_vin',
     'save_vehicle_manual',
+    'edit_vehicle',
   ]),
   SEARCHING: new Set([
     'save_customer_profile',
     'identify_vehicle_by_vin',
     'save_vehicle_manual',
+    'edit_vehicle',
     'search_catalog',
     'search_services',
     'start_basket',
@@ -669,6 +692,7 @@ const STATE_ALLOWED_TOOLS: Record<ConversationState, Set<string>> = {
     'submit_supplier_inquiry',
   ]),
   SELECTING: new Set([
+    'edit_vehicle',
     'search_catalog',
     'search_services',
     'start_basket',
@@ -698,6 +722,7 @@ const STATE_ALLOWED_TOOLS: Record<ConversationState, Set<string>> = {
     // the state becomes SELECTING, where create_order is offered.
     'identify_vehicle_by_vin',
     'save_vehicle_manual',
+    'edit_vehicle',
     'search_catalog',
     'search_services',
     'start_basket',
@@ -711,6 +736,7 @@ const STATE_ALLOWED_TOOLS: Record<ConversationState, Set<string>> = {
     'start_basket',
     'identify_vehicle_by_vin',
     'save_vehicle_manual',
+    'edit_vehicle',
   ]),
   WAITLISTED: new Set([
     'search_catalog',
@@ -718,6 +744,7 @@ const STATE_ALLOWED_TOOLS: Record<ConversationState, Set<string>> = {
     'start_basket',
     'identify_vehicle_by_vin',
     'save_vehicle_manual',
+    'edit_vehicle',
   ]),
 };
 
@@ -1266,6 +1293,28 @@ function internalTagError(body: string): string | null {
   return null;
 }
 
+/**
+ * Validates a vehicle's make/model/year/engine number for save_vehicle_manual
+ * and edit_vehicle. Returns the reason it is invalid, or null when it is fine.
+ * A vehicle our catalog sells parts for is valid by definition; only unknown
+ * ones go through the AI plausibility check.
+ */
+async function checkVehicleDetails(make: string, model: string, year: string, engineNumber: string | null): Promise<string | null> {
+  if (!validationService.isPlausibleYear(year)) return `Implausible vehicle year: ${year}.`;
+  if (engineNumber && !validationService.isPlausibleEngineNumber(engineNumber)) {
+    return `Invalid engine number format: ${engineNumber}.`;
+  }
+  const [makeCheck, modelCheck] = (await isCatalogVehicle(make, model))
+    ? [{ valid: true, reason: undefined }, { valid: true, reason: undefined }]
+    : await Promise.all([
+        validationService.validateFreeText('vehicleMake', make),
+        validationService.validateFreeText('vehicleModel', model, make),
+      ]);
+  if (!makeCheck.valid) return makeCheck.reason || 'Invalid vehicle make.';
+  if (!modelCheck.valid) return modelCheck.reason || 'Invalid vehicle model.';
+  return null;
+}
+
 const OUT_OF_STOCK_TEXT =
   /(out of stock|not in stock|no [^.?!]{0,60} in stock|not available|sem stock|fora de stock|esgotad|indispon[ií]ve|não temos [^.?!]{0,60}stock|nao temos [^.?!]{0,60}stock)/i;
 const OUT_OF_STOCK_BUTTON_IDS = new Set(['switch_part_type', 'check_suppliers', 'join_waitlist']);
@@ -1638,24 +1687,13 @@ async function executeTool(
       const year = String(input.year || '').trim();
       const engineNumber = input.engine_number ? String(input.engine_number).trim() : null;
 
-      if (!validationService.isPlausibleYear(year)) {
-        return { ok: false, error: `Implausible vehicle year: ${year}` };
+      const invalid = await checkVehicleDetails(make, model, year, engineNumber);
+      if (invalid) {
+        return {
+          ok: false,
+          error: `${invalid} The vehicle was NOT saved: tell the customer, ask them to confirm or correct it, and do NOT search parts until a vehicle is saved.`,
+        };
       }
-      if (engineNumber && !validationService.isPlausibleEngineNumber(engineNumber)) {
-        return { ok: false, error: `Invalid engine number format: ${engineNumber}` };
-      }
-      // A vehicle our catalog sells parts for is valid by definition; only
-      // unknown ones go through the AI plausibility check.
-      const [makeCheck, modelCheck] = (await isCatalogVehicle(make, model))
-        ? [{ valid: true }, { valid: true }]
-        : await Promise.all([
-            validationService.validateFreeText('vehicleMake', make),
-            validationService.validateFreeText('vehicleModel', model, make),
-          ]);
-      const notSaved =
-        ' The vehicle was NOT saved: tell the customer, ask them to confirm or correct it, and do NOT search parts until a vehicle is saved.';
-      if (!makeCheck.valid) return { ok: false, error: (makeCheck.reason || 'Invalid vehicle make.') + notSaved };
-      if (!modelCheck.valid) return { ok: false, error: (modelCheck.reason || 'Invalid vehicle model.') + notSaved };
 
       // Same car already on file (e.g. the model called this twice): keep the one row.
       const same = (x: unknown, y: string) => String(x ?? '').trim().toLowerCase() === y.toLowerCase();
@@ -1671,6 +1709,66 @@ async function executeTool(
         engine_number: engineNumber,
       });
       return { ok: true, saved: { make, model, year, engine_number: engineNumber } };
+    }
+
+    case 'edit_vehicle': {
+      const vehicleId = Number(input.vehicle_id);
+      const vehicles = await getCustomerVehicles(phone);
+      const vehicle = vehicles.find((v) => v.id === vehicleId);
+      if (!vehicle) {
+        const onFile = vehicles.map((v) => `${v.id} = ${v.make} ${v.model} ${v.year}`).join('; ');
+        return { ok: false, error: `No vehicle ${input.vehicle_id} on file for this customer. Vehicles on file: ${onFile || 'none'}.` };
+      }
+      const label = `${vehicle.make} ${vehicle.model} ${vehicle.year}`;
+
+      if (input.action === 'remove') {
+        await deleteVehicle(phone, vehicle.id);
+        return {
+          ok: true,
+          removed: label,
+          vehiclesLeft: vehicles.length - 1,
+          next: vehicles.length > 1 ? 'Confirm the removal.' : 'Confirm the removal; they have no vehicle now, so ask for one before searching parts.',
+        };
+      }
+      if (input.action !== 'update') return { ok: false, error: 'action must be "update" or "remove".' };
+
+      // A field left out keeps its saved value; an empty string clears the optional ones.
+      const pick = (value: unknown, current: string | null): string | null =>
+        value === undefined || value === null ? current : String(value).trim() || null;
+      const make = pick(input.make, vehicle.make) ?? '';
+      const model = pick(input.model, vehicle.model) ?? '';
+      const year = pick(input.year, vehicle.year) ?? '';
+      const engineNumber = pick(input.engine_number, vehicle.engine_number);
+      const licensePlate = pick(input.license_plate, vehicle.license_plate)?.toUpperCase() ?? null;
+
+      const same = (a: string | null, b: string | null) => (a ?? '').trim().toLowerCase() === (b ?? '').trim().toLowerCase();
+      const identityChanged = !same(make, vehicle.make) || !same(model, vehicle.model) || !same(year, vehicle.year);
+      if (!identityChanged && same(engineNumber, vehicle.engine_number) && same(licensePlate, vehicle.license_plate)) {
+        return { ok: true, unchanged: true, vehicle: label };
+      }
+
+      const invalid = await checkVehicleDetails(make, model, year, engineNumber);
+      if (invalid) return { ok: false, error: `${invalid} The vehicle was NOT changed: ask the customer to confirm or correct it.` };
+      if (licensePlate && !validationService.isPlausibleLicensePlate(licensePlate)) {
+        return { ok: false, error: `Invalid license plate format: ${licensePlate}. The vehicle was NOT changed.` };
+      }
+
+      const clearVin = identityChanged && !!vehicle.vin;
+      await updateVehicleDetails(phone, vehicle.id, {
+        make,
+        model,
+        year,
+        engine_number: engineNumber,
+        license_plate: licensePlate,
+        clearVin,
+      });
+      return {
+        ok: true,
+        updated: { id: vehicle.id, make, model, year, engine_number: engineNumber, license_plate: licensePlate },
+        previous: label,
+        ...(clearVin ? { vinCleared: true } : {}),
+        next: 'Confirm the change. If they were looking for a part, search again with the corrected vehicle.',
+      };
     }
 
     case 'search_catalog': {

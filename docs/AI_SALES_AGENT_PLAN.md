@@ -187,7 +187,7 @@ All proactive admin WhatsApp notifications currently use free-form messages, whi
 - [ ] **§7 acceptance scenarios** run in Portuguese.
 - [ ] **Client demo.**
 - [ ] **Proforma PDF page break** for orders with 8+ items.
-- [ ] **Agent tool to edit an existing vehicle** (today a customer can only add one, or reject a misread document photo).
+- [x] **Agent tool to edit an existing vehicle**: `edit_vehicle` updates a vehicle on file (same validation as `save_vehicle_manual`; clears the VIN when make/model/year change) or removes it. Needs a phone test.
 - [ ] **Tighter product search**: "air filter" also returns the cabin filter.
 - [ ] **Catalog image library: phone + admin test** (branch `feat/catalog-image-library`): bulk upload, sheet `images` column (products and services), missing-names warning, admin gallery (reorder/remove/add), carousel + "📷 Mais fotos". See TEST_DATA_PHASE1.md section E.
 - [ ] **Railway Volume**: attach a volume to rede-pecas-api and set `STORAGE_DIR` to its mount path before relying on uploaded images in production (a redeploy wipes the container disk).
