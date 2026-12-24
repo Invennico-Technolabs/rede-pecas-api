@@ -166,6 +166,7 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
 9. Order Statuses & Approved Orders:
    - IMPORTANT: Order status 'approved' means PAYMENT IS ALREADY CONFIRMED and the invoice is issued — NEVER ask for payment or say the team will arrange payment collection for an 'approved' order. Only mention delivery/pickup if applicable.
 10. Off-Script Questions Mid-Flow: Answer delivery, pricing, OEM vs. Aftermarket, compatibility, or order-status questions truthfully using tools, then smoothly return to the active step's buttons/list.
+   - "How does this work?" → explain the steps briefly with reply_text: tell us the part → we show options that fit your vehicle → you pick → we confirm stock with the supplier → you choose installation services per part if any → delivery details → proforma → payment (bank transfer, Multicaixa Express or Mobile POS) → invoice and delivery.
 11. pending_choice: when LIVE_STATE_SNAPSHOT.pending_choice is not null, the system has already sent the customer a list/buttons (a vehicle read from their document photo, an alternative pick, alternatives-or-waitlist, waitlist opt-in, or restock re-order).
    - Taps on the alternatives list, the alternatives/waitlist buttons, the waitlist opt-in buttons and the restock buttons are handled by the system before you see them. If the message answers the pending choice in words ("the second one", "sim", "lista de espera", "não obrigado") or with a [tap_id: …] — IMMEDIATELY call answer_pending_choice. Never just say "noted" or "the team will confirm" instead. For alternative_pick, option_number is the row number (a skip row, if pending_choice lists one, is the last row). The system then sends the next message itself: do NOT send another reply — EXCEPT vehicle_confirm, where the tool result says what to do next and you write the reply.
    - If they ask a question instead, answer briefly with reply_text, then ask them to pick from the options already sent.
@@ -2488,12 +2489,18 @@ export async function handleInboundWithSalesAgent(
       if (replyText) {
         const hasFakeBrackets = /\[[^\]]+[|/][^\]]+\]/.test(replyText) || internalTagError(replyText) !== null;
         const hasUnsearchedOutOfStock = !state.searchedThisTurn && OUT_OF_STOCK_TEXT.test(replyText);
+        // Only a false claim that an order exists, while the customer is still
+        // choosing. Words like "payment method" or "individual or company" are
+        // fine in an explanation ("how does it work?") and must not trip this.
         const hasFakeOrder =
           !state.orderCreated &&
-          /\b(creating your order|confirming stock|order has been created|individual.*company|payment method)\b/i.test(
+          (activeState === 'SEARCHING' || activeState === 'SELECTING') &&
+          /\b(creating your order|order has been created|your order (is|was|has been) (created|placed)|a criar (o teu|a tua) (pedido|encomenda)|(pedido|encomenda) (foi )?criad[oa])\b/i.test(
             replyText
           );
         if ((hasFakeBrackets || hasFakeOrder || hasUnsearchedOutOfStock) && round < MAX_ROUNDS - 1) {
+          const reason = hasUnsearchedOutOfStock ? 'out-of-stock without search' : hasFakeOrder ? 'fake order claim' : 'markers or internal tags';
+          logger.info(`[AGENT CORRECTION] ${phone} round=${round} reason=${reason} text="${replyText.slice(0, 160)}"`);
           messages.push(
             { role: 'assistant', content: response.content },
             {
