@@ -730,7 +730,18 @@ const STATE_ALLOWED_TOOLS: Record<ConversationState, Set<string>> = {
     'join_waitlist',
     'submit_supplier_inquiry',
   ]),
-  VERIFYING: new Set([]),
+  // A new purchase may start while the team verifies this payment; after the
+  // search the state becomes SELECTING, where create_order is offered.
+  VERIFYING: new Set([
+    'identify_vehicle_by_vin',
+    'save_vehicle_manual',
+    'edit_vehicle',
+    'search_catalog',
+    'search_services',
+    'start_basket',
+    'join_waitlist',
+    'submit_supplier_inquiry',
+  ]),
   CONFIRMED: new Set([
     'search_catalog',
     'search_services',
@@ -764,6 +775,23 @@ function getToolsForState(state: ConversationState, hasPendingChoice: boolean): 
   return filtered.map((tool, index) =>
     index === filtered.length - 1 ? { ...tool, cache_control: { type: 'ephemeral' } } : tool
   );
+}
+
+/**
+ * start_basket's part names, however the model sent them: an array, a JSON
+ * array in a string ("[\"oil filter\", \"brake pads\"]"), or a comma list.
+ */
+function toPartList(raw: unknown): string[] {
+  let value = raw;
+  if (typeof value === 'string') {
+    const text = value.trim();
+    try {
+      value = text.startsWith('[') ? JSON.parse(text) : text.split(/\s*(?:,|;|\band\b|\be\b)\s*/i);
+    } catch {
+      value = text.split(/\s*[,;]\s*/);
+    }
+  }
+  return Array.isArray(value) ? value.map((p) => String(p ?? '').trim()).filter(Boolean) : [];
 }
 
 /** Deletes the last search's offers and out-of-stock match (and the offers' timestamp). */
@@ -837,6 +865,9 @@ function deriveConversationState(params: {
       case 'awaiting_proof_verification':
       case 'payment_proof_received':
       case 'awaiting_agent_confirmation':
+        // Paid, waiting on the team: like an unpaid order, it never blocks a
+        // new purchase once the customer has searched again or has a basket.
+        if (params.hasRecentOffers || hasActiveBasket(params.pendingBasket)) return 'SELECTING';
         return 'VERIFYING';
       default:
         break;
@@ -1601,9 +1632,10 @@ async function executeTool(
     }
 
     case 'save_vehicle_manual': {
-      const make = String(input.make || '').trim();
-      const model = String(input.model || '').trim();
-      const year = String(input.year || '').trim();
+      // The model sometimes prefixes the keys (vehicle_make…), as in search_catalog.
+      const make = String(input.make || input.vehicle_make || '').trim();
+      const model = String(input.model || input.vehicle_model || '').trim();
+      const year = String(input.year || input.vehicle_year || '').trim();
       const engineNumber = input.engine_number ? String(input.engine_number).trim() : null;
 
       const invalid = await checkVehicleDetails(make, model, year, engineNumber);
@@ -1816,9 +1848,7 @@ async function executeTool(
     }
 
     case 'start_basket': {
-      const parts = Array.isArray(input.parts)
-        ? input.parts.map((p: any) => String(p || '').trim()).filter(Boolean)
-        : [];
+      const parts = toPartList(input.parts ?? input.part_names);
       if (parts.length < 2) {
         return { ok: false, error: 'At least 2 parts are required to start a multi-product basket.' };
       }
@@ -2398,7 +2428,7 @@ export async function handleInboundWithSalesAgent(
         const hasFakeOrder =
           !state.orderCreated &&
           (activeState === 'SEARCHING' || activeState === 'SELECTING') &&
-          /\b(creating your order|order has been created|your order (is|was|has been) (created|placed)|a criar (o teu|a tua) (pedido|encomenda)|(pedido|encomenda) (foi )?criad[oa])\b/i.test(
+          /\b(creating your order|placing (the|your) order|order has been created|your order (is|was|has been) (created|placed)|a criar (o teu|a tua) (pedido|encomenda)|(pedido|encomenda) (foi )?criad[oa])\b/i.test(
             replyText
           );
         if ((hasFakeBrackets || hasFakeOrder || hasUnsearchedOutOfStock) && round < MAX_ROUNDS - 1) {
