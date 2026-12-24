@@ -199,6 +199,15 @@ async function processMessageFlow(
     return;
   }
 
+  // "✅ Yes, use this" on the saved delivery details → summary, proforma and
+  // payment question straight away; then the payment-method buttons. Both in code.
+  if (buttonReplyId === 'order_profile_use_saved' && (await productService.handleUseSavedProfileTap(phone))) {
+    return;
+  }
+  if (buttonReplyId && (await paymentService.handlePaymentMethodTap(phone, buttonReplyId))) {
+    return;
+  }
+
   if (location) {
     // The agent turns the pin into a readable address; the coordinates are
     // kept aside and stored with it by save_customer_profile (admin map link).

@@ -29,7 +29,8 @@ import {
   getOrdersAwaitingCourtesyMessage,
   markCourtesyMessageSent,
   getOrdersAwaitingAdminReminder,
-  markAdminReminderSent
+  markAdminReminderSent,
+  getLatestOrderByStatus
 } from '../models/order.model.js';
 import { getCustomerVehicles } from '../models/vehicle.model.js';
 import { addToWaitlist, claimWaitingForRestock, setWaitlistResponse } from '../models/waitlist.model.js';
@@ -504,6 +505,28 @@ async function buildProformaLineItems(orderNumber: string, locale: 'pt' | 'en'):
     lines.push({ description: order.service_name, reference: '—', price: isNaN(rawSvcPrice) ? 0 : rawSvcPrice, supplierNote: null, isService: true });
   }
   return lines;
+}
+
+/**
+ * Handles the "✅ Yes, use this" tap on the saved-details question
+ * (startOrderProfileCapture): the saved type/NIF/address are kept and the
+ * summary, proforma and payment question go out straight away — in code, not
+ * left to the agent. Returns false when there is no order waiting for details
+ * or the saved details are incomplete (the agent then asks for them).
+ */
+export async function handleUseSavedProfileTap(phone: string): Promise<boolean> {
+  const order = await getLatestOrderByStatus(phone, ['awaiting_customer_details']);
+  if (!order) {
+    const messages = await resolveMessages(phone);
+    await sendReply(phone, messages.agent.choiceExpired());
+    return true;
+  }
+  const customer = await getCustomerByPhone(phone);
+  const complete =
+    !!customer?.customer_type && !!customer?.address && (customer.customer_type === 'individual' || !!customer.nif);
+  if (!complete) return false;
+  await sendProformaAndAskPayment(phone, order.number);
+  return true;
 }
 
 /**
