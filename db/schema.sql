@@ -715,7 +715,7 @@ END $$;
 -- ============================================================
 CREATE TABLE IF NOT EXISTS admin_alerts (
   id            SERIAL PRIMARY KEY,
-  type          TEXT NOT NULL,              -- 'payment_proof' | 'in_person_payment' | 'order_status_request' | 'supplier_inquiry'
+  type          TEXT NOT NULL,              -- 'payment_proof' | 'in_person_payment' | 'order_status_request' | 'supplier_inquiry' | 'ai_budget_alert'
   order_number  TEXT REFERENCES orders(number), -- NULL for 'supplier_inquiry' (no order exists yet)
   message       TEXT NOT NULL,
   read_at       TIMESTAMPTZ,

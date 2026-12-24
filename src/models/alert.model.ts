@@ -38,5 +38,16 @@ export async function getAlerts(): Promise<AdminAlert[]> {
  * dismissed by the panel.
  */
 export async function markAlertRead(id: number): Promise<void> {
-  await db.query(`UPDATE admin_alerts SET read_at = NOW() WHERE id = $1`, [id]);
+  await db.query(`UPDATE admin_alerts SET read_at = NOW() WHERE id = $1 AND read_at IS NULL`, [id]);
+}
+
+/** Stamps `read_at` on every unread alert, for the panel's "mark all read". */
+export async function markAllAlertsRead(): Promise<void> {
+  await db.query(`UPDATE admin_alerts SET read_at = NOW() WHERE read_at IS NULL`);
+}
+
+/** Counts unread alerts, for the panel's bell badge (the list itself is capped at 100). */
+export async function countUnreadAlerts(): Promise<number> {
+  const { rows } = await db.query(`SELECT COUNT(*)::int AS count FROM admin_alerts WHERE read_at IS NULL`);
+  return rows[0].count;
 }

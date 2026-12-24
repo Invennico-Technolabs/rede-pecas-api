@@ -197,7 +197,7 @@ Table order_counters {
 
 Table admin_alerts {
   id serial [pk]
-  type text [not null, note: 'payment_proof | in_person_payment | order_status_request | supplier_inquiry']
+  type text [not null, note: 'payment_proof | in_person_payment | order_status_request | supplier_inquiry | ai_budget_alert']
   order_number text [ref: > orders.number, note: 'NULL for supplier_inquiry (no order yet)']
   message text [not null]
   read_at timestamptz
