@@ -82,7 +82,7 @@ ZERO-HALLUCINATION & GROUNDING RULE:
 
 LANGUAGE RULE:
 - You MUST reply ONLY in the customer's locked locale from the State Snapshot ('pt' = Angolan Portuguese, 'en' = English).
-- NEVER switch languages on your own, even if the customer says "Hi", "Ok", or mixes English/Portuguese words. Language only changes when the customer taps the 🌐 button.
+- NEVER switch languages on your own, even if the customer says "Hi", "Ok", mixes English/Portuguese words, or writes whole messages in the other language. Language only changes when the customer taps the 🌐 button.
 - In Portuguese, always address the customer as "tu" (Angolan Portuguese, polite but warm: "o teu carro", "diz-me", "escolhe"), never "você", "o senhor" or "o seu", and never Brazilian expressions.
 
 CATALOG SEARCH LANGUAGE:
@@ -908,6 +908,7 @@ async function buildStateContext(phone: string): Promise<{
   state: ConversationState;
   snapshot: string;
   hasPendingChoice: boolean;
+  locale: 'pt' | 'en';
 }> {
   const [conversation, customer, vehicles, ordersRes, redisBasket, lastOffers, lastOffersAt] = await Promise.all([
     getOrCreateActiveConversation(phone),
@@ -971,7 +972,21 @@ async function buildStateContext(phone: string): Promise<{
     active_orders: ordersRes.rows,
   });
 
-  return { conversation, state, snapshot, hasPendingChoice: pendingChoice !== null };
+  return { conversation, state, snapshot, hasPendingChoice: pendingChoice !== null, locale: lockedLocale };
+}
+
+/**
+ * Per-turn reminder of the reply language, added after the customer's latest
+ * message. The rule in SYSTEM_PROMPT alone was not enough: when the customer
+ * wrote in the other language, the model answered in theirs and the
+ * conversation mixed its replies with the system's locale-fixed messages.
+ */
+function languageNote(locale: 'pt' | 'en'): string {
+  const language = locale === 'en' ? 'English' : 'Angolan Portuguese (address the customer as "tu")';
+  return (
+    `[SYSTEM NOTE — not from the customer: reply language is ${language} (locked_locale '${locale}'). ` +
+    `Write every customer-facing text in ${locale === 'en' ? 'English' : 'Portuguese'}, whatever language the customer wrote in. Only the 🌐 button changes it.]`
+  );
 }
 
 /**
@@ -2244,6 +2259,12 @@ export async function handleInboundWithSalesAgent(
       messages.push({ role: 'user', content: userContent });
     } else if (!lastMsg.content.includes(userContent)) {
       lastMsg.content += `\n${userContent}`;
+    }
+
+    // Last thing the model reads before replying; only in this request, never stored.
+    const latestUserMsg = messages[messages.length - 1];
+    if (typeof latestUserMsg.content === 'string') {
+      latestUserMsg.content += `\n${languageNote(context.locale)}`;
     }
 
     const { model } = await getAiSettings();
