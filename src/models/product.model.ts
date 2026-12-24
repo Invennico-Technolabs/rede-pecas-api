@@ -1,5 +1,6 @@
 import { db } from '../config/db.js';
 import { logger } from '../config/logger.js';
+import { imageSelectColumns } from './catalogImageSql.js';
 
 // `Product.id` is `product_suppliers.id` (a specific supplier's offer of a
 // part) throughout this app — orders, the waitlist, and search results all
@@ -35,6 +36,13 @@ export interface Product {
   volume_liters?: number | null;
   specification?: string | null;
   interval_km?: number | null;
+  /** Image-library names (or full URLs) in order; first = main photo. Writable via updateProduct. */
+  images?: string[];
+  /** Every listed image with its URL (null while not uploaded). Read-only. */
+  image_list?: { name: string; url: string | null }[];
+  /** URLs of the photos that can be shown, in order. Read-only. */
+  image_urls?: string[];
+  /** First shown photo (derived; there is no image_url column any more). Read-only. */
   image_url?: string | null;
   active?: boolean;
   supplier?: string;
@@ -63,7 +71,28 @@ const AND_TSQUERY = `plainto_tsquery('english', unaccent($1))`;
 
 export type SearchMatchMode = 'all' | 'any';
 
+const PRODUCT_IMAGE_COLUMNS = imageSelectColumns('p.images', 'products');
+
 const SEARCH_CANDIDATE_LIMIT = 50;
+
+/**
+ * True when our own catalog lists this make + model in a product's vehicle
+ * fit. Fit values can hold several names split by "/" ("Hyundai/Kia",
+ * "QQ/Face"); any one matching counts, case-insensitively. Used to skip the
+ * AI plausibility check for vehicles we sell parts for (it once rejected
+ * "Chery Face", which the catalog lists).
+ */
+export async function isCatalogVehicle(make: string, model: string): Promise<boolean> {
+  if (!make.trim() || !model.trim()) return false;
+  const { rowCount } = await db.query(
+    `SELECT 1 FROM product_vehicles pv
+      WHERE EXISTS (SELECT 1 FROM unnest(string_to_array(lower(pv.vehicle_make), '/')) mk WHERE trim(mk) = lower(trim($1)))
+        AND EXISTS (SELECT 1 FROM unnest(string_to_array(lower(COALESCE(pv.vehicle_model, '')), '/')) md WHERE trim(md) = lower(trim($2)))
+      LIMIT 1`,
+    [make, model]
+  );
+  return !!rowCount;
+}
 
 // Aggregates every compatible-vehicle fit of product `p` into `vf.fits`, for
 // the in-app anyFitMatches check — shared by the in-stock and out-of-stock
@@ -199,7 +228,7 @@ export async function searchProductsInInventory({
       ps.delivery_time,
       p.service_category,
       p.product_type,
-      p.image_url,
+      ${PRODUCT_IMAGE_COLUMNS},
       ps.supplier_id,
       s.name AS supplier,
       s.rating AS supplier_rating,
@@ -291,7 +320,7 @@ const ADMIN_PRODUCT_SELECT = `
     p.volume_liters,
     p.specification,
     p.interval_km,
-    p.image_url,
+    ${PRODUCT_IMAGE_COLUMNS},
     ps.price,
     ps.quantity,
     ps.delivery_time,

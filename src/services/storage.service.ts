@@ -1,13 +1,11 @@
 import fs from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
+import sharp from 'sharp';
+import { config } from '../config/config.js';
 import { db } from '../config/db.js';
 import { logger } from '../config/logger.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-const STORAGE_ROOT = path.join(__dirname, '../../storage');
+const STORAGE_ROOT = config.storageDir;
 
 export type DocumentKind = 'vehicle_photo' | 'payment_proof' | 'proforma_pdf' | 'invoice_pdf';
 
@@ -113,46 +111,89 @@ export function detectCatalogImageExt(buffer: Buffer): 'jpg' | 'png' | 'webp' | 
   return null;
 }
 
+const MIME_BY_EXT: Record<'jpg' | 'png' | 'webp', string> = {
+  jpg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+};
+
 /**
- * Saves an uploaded product or service image under `storage/catalog/<kind>/`,
- * removes any previous locally-hosted image for the same record, and returns
- * the relative API URL path (`/v1/media/catalog/<kind>/<filename>`).
+ * Turns an uploaded file name or a name typed in the import sheet into the
+ * library name both sides match on: an image extension dropped, lower case,
+ * spaces / "/" / "." as "_", only a-z 0-9 _ - kept, no "_" at the ends
+ * ("Oil Filter_1.JPG" → "oil_filter_1", "4010A038/MR_1" → "4010a038_mr_1").
+ * Returns "" when nothing usable is left.
  */
-export function saveCatalogImage(
+export function normalizeImageName(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\.(jpe?g|png|webp)$/i, '')
+    .toLowerCase()
+    .replace(/[\s/.]+/g, '_')
+    .replace(/[^a-z0-9_-]/g, '')
+    .replace(/^_+|_+$/g, '');
+}
+
+/** The URL path a library file is served at (see media.route.ts). */
+export function catalogImageUrl(kind: CatalogImageKind, fileName: string): string {
+  return `/v1/media/catalog/${kind}/${fileName}`;
+}
+
+export interface LibraryImage {
+  name: string;
+  fileName: string;
+  url: string;
+}
+
+/**
+ * Saves an image into the catalog image library under its own name
+ * (`<name>.<ext>` in `<STORAGE_DIR>/catalog/<kind>/`) and records it in
+ * `catalog_images`. Uploading a name that already exists replaces its file —
+ * that is how a photo is changed. WebP is converted to JPEG, because WhatsApp
+ * image messages accept only JPEG and PNG. Throws UNSUPPORTED_IMAGE_FORMAT for
+ * anything but JPEG/PNG/WebP and INVALID_IMAGE_NAME for a name with no
+ * usable characters.
+ */
+export async function saveLibraryImage(
   kind: CatalogImageKind,
-  recordId: number,
-  buffer: Buffer,
-  previousUrl?: string | null
-): { url: string; ext: 'jpg' | 'png' | 'webp' } {
-  const ext = detectCatalogImageExt(buffer);
-  if (!ext) {
-    throw new Error('UNSUPPORTED_IMAGE_FORMAT');
+  name: string,
+  buffer: Buffer
+): Promise<LibraryImage> {
+  let ext = detectCatalogImageExt(buffer);
+  if (!ext) throw new Error('UNSUPPORTED_IMAGE_FORMAT');
+  if (!name) throw new Error('INVALID_IMAGE_NAME');
+  if (ext === 'webp') {
+    buffer = await sharp(buffer).flatten({ background: '#ffffff' }).jpeg({ quality: 85 }).toBuffer();
+    ext = 'jpg';
   }
 
   const dir = path.join(CATALOG_STORAGE_ROOT, kind);
   fs.mkdirSync(dir, { recursive: true });
+  const fileName = `${name}.${ext}`;
+  fs.writeFileSync(path.join(dir, fileName), buffer);
 
-  const fileName = `${recordId}-${Date.now()}.${ext}`;
-  const filePath = path.join(dir, fileName);
-  fs.writeFileSync(filePath, buffer);
+  const { rows } = await db.query<{ old_file: string | null }>(
+    `WITH prev AS (SELECT file_name FROM catalog_images WHERE kind = $1 AND name = $2)
+     INSERT INTO catalog_images (kind, name, file_name, mime_type)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (kind, name)
+       DO UPDATE SET file_name = EXCLUDED.file_name, mime_type = EXCLUDED.mime_type, updated_at = NOW()
+     RETURNING (SELECT file_name FROM prev) AS old_file`,
+    [kind, name, fileName, MIME_BY_EXT[ext]]
+  );
 
-  // Clean up previous locally-stored image if it belonged to this catalog folder
-  const prefix = `/v1/media/catalog/${kind}/`;
-  if (previousUrl && previousUrl.startsWith(prefix)) {
-    const oldName = path.basename(previousUrl.slice(prefix.length));
-    const oldPath = path.join(dir, oldName);
-    if (oldName !== fileName && fs.existsSync(oldPath)) {
-      try {
-        fs.unlinkSync(oldPath);
-      } catch (err) {
-        logger.warn(`[STORAGE] Could not remove replaced catalog image ${oldPath}`, err);
-      }
+  // Same name re-uploaded in another format (oilfilter_1.png → .jpg): drop the old file.
+  const oldFile = rows[0]?.old_file;
+  if (oldFile && oldFile !== fileName) {
+    try {
+      fs.unlinkSync(path.join(dir, oldFile));
+    } catch (err) {
+      logger.warn(`[STORAGE] Could not remove replaced catalog image ${oldFile}`, err);
     }
   }
 
-  const url = `${prefix}${fileName}`;
-  logger.debug(`[STORAGE] Saved catalog image ${kind}#${recordId} -> ${filePath}`);
-  return { url, ext };
+  logger.debug(`[STORAGE] Saved library image ${kind}/${fileName}`);
+  return { name, fileName, url: catalogImageUrl(kind, fileName) };
 }
 
 /**
@@ -161,7 +202,7 @@ export function saveCatalogImage(
  */
 export function resolveCatalogImagePath(kind: string, filename: string): string | null {
   if (kind !== 'products' && kind !== 'services') return null;
-  if (!/^[0-9]+-[0-9]+\.(jpg|png|webp)$/.test(filename)) return null;
+  if (!/^[a-z0-9_-]+\.(jpg|png|webp)$/.test(filename)) return null;
 
   const filePath = path.join(CATALOG_STORAGE_ROOT, kind, filename);
   return fs.existsSync(filePath) ? filePath : null;

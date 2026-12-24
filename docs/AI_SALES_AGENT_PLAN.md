@@ -163,6 +163,7 @@ All proactive admin WhatsApp notifications currently use free-form messages, whi
   * **2+ items with `image_url`:** Send an interactive **Media Card Carousel** (`reply_carousel` — each card displays the product/service image, name/SKU/price/delivery summary, and a quick-reply selection button).
   * **1 item with `image_url`:** Send **Interactive Reply Buttons with an Image Header** (`reply_buttons` with media header).
   * **Automatic Fallback to `reply_list`:** If any item lacks `image_url`, if `APP_URL` is not public HTTPS (and media upload fails), or if the Meta Carousel API returns an error, automatically fall back to the existing `reply_list` interactive list so the customer always receives results without failure.
+* **Several photos per item (2026-12-23):** products and services carry an ordered `images` list of image-library names (see CLAUDE.md, *Catalog images*). The card/header shows photo 1 (`image_url`, derived). An item with 2+ photos gets a second quick-reply **"📷 Mais fotos" / "📷 More photos"** (`more_photos_<offer_id>`); if Meta rejects a second card button the carousel is resent without it. The tap, or a typed request such as "mostra mais fotos", calls `send_product_photos` (allowed in every state): it sends photos 2…n only, then the agent asks about ordering in a plain text/buttons message with no image header and no repeat button.
 
 ---
 
@@ -175,3 +176,21 @@ All proactive admin WhatsApp notifications currently use free-form messages, whi
 3. **`approved` order status clarity:** System prompt explicitly instructs Claude that `status: 'approved'` means **payment is already confirmed** — never ask for payment or arrange a TPA payment visit for an approved order.
 4. **No `ORDER_STATUS_PATTERN` hijacking:** Bypass regex `ORDER_STATUS_PATTERN` when `salesAgent` is active so follow-up questions containing `"order status"` are answered naturally instead of triggering duplicate admin alerts.
 5. **WhatsApp formatting & English `humanize`:** Enforce single-asterisk `*bold*` (never `**double**`), and allow `"Peças"` / `"Rede Peças"` in `humanize.service.ts`'s English-output check.
+
+---
+
+## 11. Remaining Phase 1 Checks (2026-12-23)
+
+- [ ] **Installation service add-on: phone test** (committed 563ba94): single product + service, basket + services, and "Só a peça" / "Part only". Confirm the service price shows in the order total, the proforma PDF, the admin stock-confirmation message and the admin panel order view.
+- [ ] **Meta templates** created and approved in `en`: `admin_stock_confirmation`, `admin_payment_proof_review`, `admin_general_alert`, `admin_password_reset_otp` (§8). The code is already wired, with a free-form fallback.
+- [ ] **`WHATSAPP_BUSINESS_ACCOUNT_ID` / token permission**: Meta rejects the current value, so templates cannot be listed.
+- [ ] **§7 acceptance scenarios** run in Portuguese.
+- [ ] **Client demo.**
+- [ ] **Proforma PDF page break** for orders with 8+ items.
+- [ ] **Agent tool to edit an existing vehicle** (today a customer can only add one, or reject a misread document photo).
+- [ ] **Tighter product search**: "air filter" also returns the cabin filter.
+- [ ] **Catalog image library: phone + admin test** (branch `feat/catalog-image-library`): bulk upload, sheet `images` column (products and services), missing-names warning, admin gallery (reorder/remove/add), carousel + "📷 Mais fotos". See TEST_DATA_PHASE1.md section E.
+- [ ] **Railway Volume**: attach a volume to rede-pecas-api and set `STORAGE_DIR` to its mount path before relying on uploaded images in production (a redeploy wipes the container disk).
+- [ ] **Admin alerts feed**: the panel doesn't read `GET /v1/admin/alerts` yet (only the WhatsApp pushes reach admins). Decide: build it now, or leave it to Phase 2.
+
+*Out of scope:* the Vendus invoicing integration (Workstream E) was dropped on 2026-12-23. The PDFKit final invoice stays the only implementation.

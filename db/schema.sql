@@ -119,7 +119,6 @@ CREATE TABLE IF NOT EXISTS products (
 
   specification    TEXT,
   interval_km      INT,
-  image_url        TEXT,
 
   -- Control
   active           BOOLEAN DEFAULT true,
@@ -246,7 +245,6 @@ ALTER TABLE products ADD COLUMN IF NOT EXISTS engine_type TEXT;
 ALTER TABLE products ADD COLUMN IF NOT EXISTS volume_liters NUMERIC(5,2);
 ALTER TABLE products ADD COLUMN IF NOT EXISTS specification TEXT;
 ALTER TABLE products ADD COLUMN IF NOT EXISTS interval_km INT;
-ALTER TABLE products ADD COLUMN IF NOT EXISTS image_url TEXT;
 
 -- Backfill placeholders for rows inserted before this migration (the CSV
 -- importer always supplies real values for these — this only covers
@@ -422,7 +420,6 @@ CREATE TABLE IF NOT EXISTS services (
   available_at_home     BOOLEAN NOT NULL DEFAULT false,
   base_travel_fee       NUMERIC(12,2),
   logistics_fee_notes   TEXT,
-  image_url             TEXT,
   active                BOOLEAN DEFAULT true,
   created_at            TIMESTAMPTZ DEFAULT NOW(),
   updated_at            TIMESTAMPTZ DEFAULT NOW(),
@@ -430,11 +427,83 @@ CREATE TABLE IF NOT EXISTS services (
   UNIQUE (provider_id, service_name)
 );
 
-ALTER TABLE services ADD COLUMN IF NOT EXISTS image_url TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_services_provider ON services (provider_id);
 CREATE INDEX IF NOT EXISTS idx_services_category ON services (service_category);
 CREATE INDEX IF NOT EXISTS idx_services_active ON services (active) WHERE active = true;
+
+-- ============================================================
+-- CATALOG IMAGE LIBRARY
+-- ============================================================
+-- Images bulk-uploaded from the admin panel keep their own name
+-- (e.g. "oilfilter_1"). Products and services point at them by name through
+-- their `images` array (filled from the import sheet's `images` column), so
+-- a name can be listed before its file is uploaded and links up once it is.
+-- `name` is the normalised file name without extension (lower case, only
+-- a-z 0-9 _ -); `file_name` is the file under <STORAGE_DIR>/catalog/<kind>/.
+-- Uploading the same name again replaces the file (updated_at changes).
+CREATE TABLE IF NOT EXISTS catalog_images (
+  id          SERIAL PRIMARY KEY,
+  kind        TEXT NOT NULL CHECK (kind IN ('products', 'services')),
+  name        TEXT NOT NULL,
+  file_name   TEXT NOT NULL,
+  mime_type   TEXT NOT NULL,
+  created_at  TIMESTAMPTZ DEFAULT NOW(),
+  updated_at  TIMESTAMPTZ DEFAULT NOW(),
+
+  UNIQUE (kind, name)
+);
+
+-- Ordered image names; the first is the main photo. An entry can also be a
+-- full https:// URL (kept from the old image_url column).
+ALTER TABLE products ADD COLUMN IF NOT EXISTS images TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE services ADD COLUMN IF NOT EXISTS images TEXT[] NOT NULL DEFAULT '{}';
+
+-- One-time copy of the old single image_url into the library + images.
+-- Only touches rows whose images is still empty, so it is a no-op on re-run.
+-- Then image_url is dropped: responses derive it from images.
+DO $$
+DECLARE
+  k TEXT;
+BEGIN
+  FOREACH k IN ARRAY ARRAY['products', 'services'] LOOP
+    IF EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_name = k AND column_name = 'image_url'
+    ) THEN
+      EXECUTE format($f$
+        INSERT INTO catalog_images (kind, name, file_name, mime_type)
+        SELECT DISTINCT %1$L, lower(regexp_replace(f, '\.[^.]+$', '')), f,
+               CASE lower(substring(f from '\.([^.]+)$'))
+                 WHEN 'png' THEN 'image/png'
+                 WHEN 'webp' THEN 'image/webp'
+                 ELSE 'image/jpeg'
+               END
+        FROM (
+          SELECT substring(image_url from '^/v1/media/catalog/%1$s/([^/?#]+)$') AS f
+          FROM %1$I
+          WHERE images = '{}'
+        ) x
+        WHERE f IS NOT NULL
+        ON CONFLICT (kind, name) DO NOTHING
+      $f$, k);
+
+      EXECUTE format($f$
+        UPDATE %1$I SET images = ARRAY[
+          CASE
+            WHEN image_url LIKE '/v1/media/catalog/%1$s/%%'
+              THEN lower(regexp_replace(substring(image_url from '([^/]+)$'), '\.[^.]+$', ''))
+            ELSE image_url
+          END
+        ]
+        WHERE image_url IS NOT NULL AND trim(image_url) <> '' AND images = '{}'
+      $f$, k);
+    END IF;
+  END LOOP;
+END $$;
+
+ALTER TABLE products DROP COLUMN IF EXISTS image_url;
+ALTER TABLE services DROP COLUMN IF EXISTS image_url;
 
 -- ============================================================
 -- ORDERS

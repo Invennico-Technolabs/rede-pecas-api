@@ -1,11 +1,14 @@
 import * as XLSX from 'xlsx';
 import { ApiError } from '../utils/ApiError.js';
 import { importServicesBatch, ImportServiceItem } from '../models/service.model.js';
+import { findMissingImages, parseImageNames } from './catalogImage.service.js';
 
 export interface ServiceImportResult {
   inserted: number;
   updated: number;
   skipped: { row: number; reasons: string[] }[];
+  /** Image names listed in the sheet with no uploaded file yet (a warning; the rows still imported). */
+  missingImages: { record: string; name: string }[];
 }
 
 const YES_VALUES = new Set(['yes', 'sim', 'true', '1']);
@@ -25,6 +28,8 @@ const HEADER_ALIASES: Record<string, string[]> = {
   availableAtHome: ['available_at_home', 'available at home', 'disponivel_domicilio'],
   baseTravelFee: ['base_travel_fee', 'base travel fee', 'taxa_deslocacao'],
   logisticsFeeNotes: ['logistics_fee_notes', 'logistics fee notes', 'notas_taxa_logistica'],
+  // Image-library names, e.g. "oilchange_1, oilchange_2" (first = main photo).
+  images: ['images', 'imagens', 'image_names', 'image_url', 'image url', 'url_imagem'],
 };
 
 const REQUIRED_COLUMNS: { field: keyof typeof HEADER_ALIASES; label: string }[] = [
@@ -114,6 +119,7 @@ function validateServiceRow(row: Record<string, any>, rowNumber: number): { item
       availableAtHome,
       baseTravelFee: baseTravelFee !== undefined && !Number.isNaN(baseTravelFee) ? baseTravelFee : undefined,
       logisticsFeeNotes: pickStr('logisticsFeeNotes'),
+      images: parseImageNames(pickStr('images')),
     },
   };
 }
@@ -148,7 +154,11 @@ export async function importServicesFromFile(fileBuffer: Buffer): Promise<Servic
   });
 
   const { inserted, updated } = await importServicesBatch(items, null);
-  return { inserted, updated, skipped };
+  const missingImages = await findMissingImages(
+    'services',
+    items.map((i) => ({ label: i.serviceName, images: i.images ?? [] }))
+  );
+  return { inserted, updated, skipped, missingImages };
 }
 
 const TEMPLATE_HEADER_ROW = [
@@ -166,6 +176,7 @@ const TEMPLATE_HEADER_ROW = [
   'Available At Home',
   'Base Travel Fee',
   'Logistics Fee Notes',
+  'Images',
 ];
 
 /**

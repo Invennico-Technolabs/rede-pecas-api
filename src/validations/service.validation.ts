@@ -21,6 +21,10 @@ export const serviceUpdate: ValidationSchema = {
       available_at_home: Joi.boolean(),
       base_travel_fee: Joi.number().min(0).allow(null),
       logistics_fee_notes: Joi.string().allow('', null),
+      // Image-library names (or full URLs) in order, first = main photo — to
+      // reorder or remove images. image_url is still accepted from older admin
+      // builds but ignored: it is derived from images now.
+      images: Joi.array().items(Joi.string().trim().max(500)).max(30),
       image_url: Joi.string().allow('', null),
       active: Joi.boolean(),
       providerName: Joi.string(),

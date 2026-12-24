@@ -124,6 +124,10 @@ export const productUpdate: ValidationSchema = {
       volume_liters: Joi.number().allow(null),
       specification: Joi.string().allow('', null),
       interval_km: Joi.number().integer().allow(null),
+      // Image-library names (or full URLs) in order, first = main photo — to
+      // reorder or remove images. image_url is still accepted from older admin
+      // builds but ignored: it is derived from images now.
+      images: Joi.array().items(Joi.string().trim().max(500)).max(30),
       image_url: Joi.string().allow('', null),
       synonyms: Joi.string(),
       description: Joi.string(),

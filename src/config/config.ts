@@ -34,6 +34,13 @@ export const config = {
   env: process.env.NODE_ENV || 'development',
   port: parseInt(process.env.PORT || '4000', 10),
   appUrl: process.env.APP_URL || 'http://localhost:4000',
+  // Root folder for files we keep on disk: customer documents (vehicle
+  // photos, payment proofs, proforma/invoice PDFs) and the catalog image
+  // library. On Railway set STORAGE_DIR to a mounted Volume's path, or every
+  // redeploy wipes these files. Defaults to <project>/storage for local dev.
+  storageDir: process.env.STORAGE_DIR
+    ? path.resolve(process.env.STORAGE_DIR)
+    : path.join(__dirname, '../../storage'),
   db: {
     url: process.env.DATABASE_URL
   },
