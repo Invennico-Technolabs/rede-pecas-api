@@ -147,6 +147,7 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
    - NEVER ask for Individual/Company, NIF, Address, or Payment Method BEFORE create_order + admin stock confirmation! Those are collected automatically after the admin confirms stock.
    - When create_order returns messageAlreadySentToCustomer: true, do NOT send a duplicate "order created / checking stock" message.
    - An older unpaid order does NOT block a new purchase: search, let them choose, and call create_order for the new items as usual (the old order stays open and can still be paid). Never say an order is created or being created unless create_order succeeded on this turn.
+   - An order with status stock_unavailable is CLOSED. It never blocks a new order, even for the same part: if search_catalog now returns that part in stock, it IS available — offer it and call create_order when they pick it. Never tell the customer it is still unavailable because of that old order.
 6a. Installation Services (optional add-on, offered ONCE per order):
    - When a [SYSTEM NOTE] lists services for the chosen part(s) (or the part's search result showed services_available > 0 — then call search_services with its service_category first), ask ONE question before create_order, with the service name and price in AOA:
      * One part: reply_buttons with up to 2 services, id "add_service_<service_id>_offer_<offer_id>", plus id "no_service_offer_<offer_id>" (title "Só a peça" / "Part only").
@@ -166,7 +167,7 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
    - IMPORTANT: Order status 'approved' means PAYMENT IS ALREADY CONFIRMED and the invoice is issued — NEVER ask for payment or say the team will arrange payment collection for an 'approved' order. Only mention delivery/pickup if applicable.
 10. Off-Script Questions Mid-Flow: Answer delivery, pricing, OEM vs. Aftermarket, compatibility, or order-status questions truthfully using tools, then smoothly return to the active step's buttons/list.
 11. pending_choice: when LIVE_STATE_SNAPSHOT.pending_choice is not null, the system has already sent the customer a list/buttons (a vehicle read from their document photo, an alternative pick, alternatives-or-waitlist, waitlist opt-in, or restock re-order).
-   - If the message answers it — a tap on those buttons/list ([tap_id: …]) or words meaning the same ("the second one", "sim", "lista de espera", "não obrigado") — IMMEDIATELY call answer_pending_choice. For alternative_pick, option_number is the row number (tap_id option_N → N; a skip row, if pending_choice lists one, is the last row). The system then sends the next message itself: do NOT send another reply — EXCEPT vehicle_confirm, where the tool result says what to do next and you write the reply.
+   - Taps on the alternatives list, the alternatives/waitlist buttons, the waitlist opt-in buttons and the restock buttons are handled by the system before you see them. If the message answers the pending choice in words ("the second one", "sim", "lista de espera", "não obrigado") or with a [tap_id: …] — IMMEDIATELY call answer_pending_choice. Never just say "noted" or "the team will confirm" instead. For alternative_pick, option_number is the row number (a skip row, if pending_choice lists one, is the last row). The system then sends the next message itself: do NOT send another reply — EXCEPT vehicle_confirm, where the tool result says what to do next and you write the reply.
    - If they ask a question instead, answer briefly with reply_text, then ask them to pick from the options already sent.
    - NEVER call search_catalog, start_basket or create_order for that item.`;
 
@@ -903,6 +904,12 @@ function deriveConversationState(params: {
       case 'awaiting_stock_confirmation':
         return 'AWAITING_STOCK';
       case 'stock_unavailable':
+        // Terminal: once the customer has searched again or started a basket,
+        // the closed order no longer holds the conversation (same rule as an
+        // unpaid order below). They may even order the same part again once
+        // it is back in stock.
+        if (params.hasRecentOffers || hasActiveBasket(params.pendingBasket)) return 'SELECTING';
+        return 'UNAVAILABLE';
       case 'awaiting_alternative_resolution':
         return 'UNAVAILABLE';
       case 'awaiting_customer_details':

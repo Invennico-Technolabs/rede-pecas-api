@@ -181,6 +181,18 @@ async function processMessageFlow(
     return;
   }
 
+  // Restock notification buttons: order now / not now, handled in code.
+  if (buttonReplyId && (await productService.handleRestockButton(phone, buttonReplyId))) {
+    return;
+  }
+
+  // Taps on the lists/buttons the system sent for an existing order
+  // (alternatives list, alternatives-or-waitlist, waitlist opt-in): handled in code.
+  const choiceTapId = listReplyId || buttonReplyId;
+  if (choiceTapId && (await productService.handleOrderChoiceTap(phone, choiceTapId, customer.name))) {
+    return;
+  }
+
   if (location) {
     // The agent turns the pin into a readable address; the coordinates are
     // kept aside and stored with it by save_customer_profile (admin map link).

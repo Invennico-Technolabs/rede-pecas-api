@@ -49,10 +49,14 @@ import {
   savePendingStockUnavailableOffer,
   clearPendingStockUnavailableOffer,
   savePendingRestockOrderOffer,
+  getPendingRestockOrderOffer,
   clearPendingRestockOrderOffer,
   savePendingAlternativeOffer,
   getPendingAlternativeOffer,
   clearPendingAlternativeOffer,
+  getPendingOptions,
+  getPendingStockUnavailableOffer,
+  getPendingWaitlistOffer,
   savePendingAlternativeResolution,
   getPendingAlternativeResolution,
   clearPendingAlternativeResolution,
@@ -99,7 +103,7 @@ function buildProductListRows(options: Product[]): { id: string; title: string; 
     ].filter(Boolean);
 
     return {
-      id: `option_${i + 1}`,
+      id: `${ALT_PICK_PREFIX}${i + 1}`,
       title: productRowTitle(item),
       description: truncate(parts.join(' • '), 72),
     };
@@ -545,7 +549,7 @@ export async function sendProformaAndAskPayment(phone: string, orderNumber: stri
  */
 function buildAlternativeListRows(options: Product[], skipLabel: string): { id: string; title: string; description: string }[] {
   const rows = buildProductListRows(options);
-  rows.push({ id: `option_${options.length + 1}`, title: truncate(skipLabel, 24), description: '' });
+  rows.push({ id: `${ALT_PICK_PREFIX}${options.length + 1}`, title: truncate(skipLabel, 24), description: '' });
   return rows;
 }
 
@@ -797,7 +801,12 @@ export async function markStockUnavailableAndOfferAlternative(orderNumber: strin
 
   const phone = order.customer_phone;
   const messages = await resolveMessages(phone);
-  await sendReplyButtons(phone, messages.agent.stockUnavailable(order.product_name, order.reference), messages.agent.stockUnavailableButtons);
+  await sendReplyButtons(
+    phone,
+    messages.agent.stockUnavailable(order.product_name, order.reference),
+    messages.agent.stockUnavailableButtons,
+    [STOCK_ALTERNATIVES_ID, STOCK_WAITLIST_ID]
+  );
   await savePendingStockUnavailableOffer(phone, {
     orderNumber,
     productId: order.product_id,
@@ -860,7 +869,10 @@ export async function processStockUnavailableChoice(
       partType: order?.part_type ?? null,
     });
     if (!options.length) {
-      await sendReplyButtons(phone, messages.agent.noStockFound(), messages.agent.noStockFoundButtons);
+      await sendReplyButtons(phone, messages.agent.noStockFound(), messages.agent.noStockFoundButtons, [
+        WAITLIST_JOIN_ID,
+        WAITLIST_DECLINE_ID,
+      ]);
       await savePendingWaitlistOffer(phone, { productId: offer.productId, productName: offer.productName });
       return true;
     }
@@ -1016,6 +1028,62 @@ export async function processWaitlistOptIn(
   return false;
 }
 
+// Ids of the lists/buttons the system sends for an existing order. A tap on
+// one of them is handled in code (handleOrderChoiceTap), never left to the
+// agent to interpret; typed answers still go through answer_pending_choice.
+export const ALT_PICK_PREFIX = 'alt_pick_';
+export const STOCK_ALTERNATIVES_ID = 'stock_alternatives';
+export const STOCK_WAITLIST_ID = 'stock_waitlist';
+export const WAITLIST_JOIN_ID = 'waitlist_join';
+export const WAITLIST_DECLINE_ID = 'waitlist_decline';
+
+/**
+ * Handles a tap on an alternatives list row or on the alternatives/waitlist
+ * and waitlist opt-in buttons, routed by the WhatsApp controller before the
+ * agent runs. A tap whose prompt is no longer pending (already answered or
+ * expired) gets a short "no longer open" reply instead of reaching the agent.
+ * Returns false for any other id.
+ */
+export async function handleOrderChoiceTap(phone: string, replyId: string, customerName: string | null): Promise<boolean> {
+  const messages = await resolveMessages(phone);
+
+  if (replyId.startsWith(ALT_PICK_PREFIX)) {
+    const row = Number(replyId.slice(ALT_PICK_PREFIX.length));
+    if (!Number.isInteger(row) || row < 1) return false;
+    const [offer, options] = await Promise.all([getPendingAlternativeOffer(phone), getPendingOptions(phone)]);
+    if (!offer || !options?.length) {
+      await sendReply(phone, messages.agent.choiceExpired());
+      return true;
+    }
+    const handled = await processAlternativeSelection(phone, null, `option_${row}`, options as Product[], offer);
+    if (!handled) await sendReply(phone, messages.agent.optionNotFound());
+    return true;
+  }
+
+  if (replyId === STOCK_ALTERNATIVES_ID || replyId === STOCK_WAITLIST_ID) {
+    const offer = await getPendingStockUnavailableOffer(phone);
+    if (!offer) {
+      await sendReply(phone, messages.agent.choiceExpired());
+      return true;
+    }
+    const firstName = customerName?.split(' ')[0] || 'Cliente';
+    await processStockUnavailableChoice(phone, replyId === STOCK_ALTERNATIVES_ID ? 'yes' : 'no', offer, firstName);
+    return true;
+  }
+
+  if (replyId === WAITLIST_JOIN_ID || replyId === WAITLIST_DECLINE_ID) {
+    const offer = await getPendingWaitlistOffer(phone);
+    if (!offer) {
+      await sendReply(phone, messages.agent.choiceExpired());
+      return true;
+    }
+    await processWaitlistOptIn(phone, replyId === WAITLIST_JOIN_ID ? 'yes' : 'no', offer);
+    return true;
+  }
+
+  return false;
+}
+
 /**
  * Notifies everyone still waiting for an offer that just came back in stock
  * (admin stock edit in the panel; the inventory import claims its own rows
@@ -1050,10 +1118,13 @@ export async function notifyWaitlistedCustomers(restockNotifications: RestockNot
         const vehicles = await getCustomerVehicles(phone);
         const vehicleSummary = vehicles.length ? `${vehicles[0].make} ${vehicles[0].model} ${vehicles[0].year}` : null;
 
+        // Explicit ids so the tap is handled in code (handleRestockButton),
+        // never left to the agent to interpret.
         await sendReplyButtons(
           phone,
           messages.agent.restockNotification(firstName, productName, vehicleSummary, formatPrice(product.price), product.supplier || ''),
-          messages.agent.restockNotificationButtons
+          messages.agent.restockNotificationButtons,
+          [`${RESTOCK_ORDER_PREFIX}${productId}`, `${RESTOCK_DECLINE_PREFIX}${productId}`]
         );
         await savePendingRestockOrderOffer(phone, { productId, productName });
       } catch (error: any) {
@@ -1062,6 +1133,9 @@ export async function notifyWaitlistedCustomers(restockNotifications: RestockNot
     }
   }
 }
+
+export const RESTOCK_ORDER_PREFIX = 'restock_order_';
+export const RESTOCK_DECLINE_PREFIX = 'restock_decline_';
 
 const RESTOCK_YES_EXTRA = /\b(order\s*now|order\s*it|pedir\s*agora|quero\s*encomendar|comprar)\b/i;
 const RESTOCK_NO_EXTRA = /\b(not\s*now|maybe\s*later|agora\s*n[ãa]o)\b/i;
@@ -1076,30 +1150,60 @@ export async function processRestockOrderChoice(
   reply: string,
   offer: { productId: number; productName: string }
 ): Promise<boolean> {
-  const messages = await resolveMessages(phone);
   const isYes = isAffirmativeReply(reply, RESTOCK_YES_EXTRA);
   const isNo = isNegativeReply(reply, RESTOCK_NO_EXTRA);
+  if (!isYes && !isNo) return false;
+  await applyRestockDecision(phone, offer, isYes);
+  return true;
+}
 
-  if (isYes) {
-    await clearPendingRestockOrderOffer(phone);
-    const product = await getProductById(offer.productId);
-    if (!product || product.quantity <= 0) {
-      // Sold out again before they answered: back on the list.
-      await addToWaitlist(offer.productId, phone);
-      await sendReply(phone, messages.agent.waitlistConfirmed(offer.productName));
-      return true;
-    }
-    await setWaitlistResponse(offer.productId, phone, 'ordered');
-    await startOrderForProduct(phone, product);
-    return true;
-  }
-  if (isNo) {
-    await clearPendingRestockOrderOffer(phone);
+/**
+ * Handles a tap on a restock notification's buttons
+ * (`restock_order_<offerId>` / `restock_decline_<offerId>`), routed by the
+ * WhatsApp controller before the agent runs. Returns false for any other id.
+ */
+export async function handleRestockButton(phone: string, buttonId: string): Promise<boolean> {
+  const wantsOrder = buttonId.startsWith(RESTOCK_ORDER_PREFIX);
+  if (!wantsOrder && !buttonId.startsWith(RESTOCK_DECLINE_PREFIX)) return false;
+  const productId = Number(buttonId.slice((wantsOrder ? RESTOCK_ORDER_PREFIX : RESTOCK_DECLINE_PREFIX).length));
+  if (!Number.isInteger(productId) || productId <= 0) return false;
+
+  const product = await getProductByIdAnyStatus(productId);
+  await applyRestockDecision(phone, { productId, productName: product?.name ?? '' }, wantsOrder);
+  return true;
+}
+
+/**
+ * The customer's answer to a restock notification, however it arrived (a
+ * tap or a typed reply): on order, starts the order (or puts them back on
+ * the waitlist if it sold out again meanwhile); on decline, records it and
+ * sends a polite reply.
+ */
+async function applyRestockDecision(
+  phone: string,
+  offer: { productId: number; productName: string },
+  wantsOrder: boolean
+): Promise<void> {
+  const messages = await resolveMessages(phone);
+  // Only clear the pending offer when it is this product's (a later
+  // notification for another product may be pending).
+  const pending = await getPendingRestockOrderOffer(phone);
+  if (!pending || pending.productId === offer.productId) await clearPendingRestockOrderOffer(phone);
+
+  if (!wantsOrder) {
     await setWaitlistResponse(offer.productId, phone, 'declined');
     await sendReply(phone, messages.agent.restockDeclined());
-    return true;
+    return;
   }
-  return false;
+  const product = await getProductById(offer.productId);
+  if (!product || product.quantity <= 0) {
+    // Sold out again before they answered: back on the list.
+    await addToWaitlist(offer.productId, phone);
+    await sendReply(phone, messages.agent.waitlistConfirmed(product?.name || offer.productName));
+    return;
+  }
+  await setWaitlistResponse(offer.productId, phone, 'ordered');
+  await startOrderForProduct(phone, product);
 }
 
 export interface InventoryImportResult {
