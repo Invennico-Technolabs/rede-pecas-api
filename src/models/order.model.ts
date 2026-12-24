@@ -210,6 +210,35 @@ export async function setOrderItemAvailability(
   ]);
 }
 
+/**
+ * Attaches (or clears, with null) the installation service of one part:
+ * a multi-item order's line item `itemId`, or — with itemId null — a
+ * single-product order's own service_name/service_price columns. The order
+ * total picks it up (unitPrice + servicePrice), so the proforma shows it.
+ */
+export async function setOrderItemService(
+  orderNumber: string,
+  itemId: number | null,
+  service: OrderServiceSnapshot | null
+): Promise<void> {
+  if (itemId === null) {
+    await db.query(
+      `UPDATE orders SET service_name = $2, service_price = $3, updated_at = NOW() WHERE number = $1`,
+      [orderNumber, service?.name ?? null, service?.price ?? null]
+    );
+    return;
+  }
+  const order = await getOrderRaw(orderNumber);
+  if (!order?.items) return;
+  const updated = (order.items as OrderItemEntry[]).map((e) =>
+    e.itemId === itemId ? { ...e, serviceName: service?.name ?? null, servicePrice: service?.price ?? null } : e
+  );
+  await db.query(`UPDATE orders SET items = $2, updated_at = NOW() WHERE number = $1`, [
+    orderNumber,
+    JSON.stringify(updated),
+  ]);
+}
+
 export interface AlternativeProduct {
   id: number;
   name: string;

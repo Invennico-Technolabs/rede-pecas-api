@@ -4,6 +4,7 @@ import * as customerService from '../services/customer.service.js';
 import { getCustomerByPhone } from '../models/customer.model.js';
 import * as vehicleService from '../services/vehicle.service.js';
 import * as productService from '../services/product.service.js';
+import * as serviceOfferService from '../services/serviceOffer.service.js';
 import * as orderProfileService from '../services/orderProfile.service.js';
 import * as orderStatusService from '../services/orderStatus.service.js';
 import * as paymentService from '../services/payment.service.js';
@@ -190,6 +191,11 @@ async function processMessageFlow(
   // (alternatives list, alternatives-or-waitlist, waitlist opt-in): handled in code.
   const choiceTapId = listReplyId || buttonReplyId;
   if (choiceTapId && (await productService.handleOrderChoiceTap(phone, choiceTapId, customer.name))) {
+    return;
+  }
+
+  // Installation service question for one part (after stock is confirmed): handled in code.
+  if (choiceTapId && (await serviceOfferService.handleServiceTap(phone, choiceTapId))) {
     return;
   }
 

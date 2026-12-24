@@ -40,7 +40,7 @@ import { sendReply, sendReplyButtons, sendReplyList } from './reply.service.js';
 import { extractBoldTerms } from './humanize.service.js';
 import { generateProformaPDF, sendProformaWhatsApp } from './pdf.service.js';
 import { askPaymentMethod } from './payment.service.js';
-import { startOrderProfileCapture } from './orderProfile.service.js';
+import { startServiceOffers } from './serviceOffer.service.js';
 import {
   savePendingOptions,
   clearPendingOptions,
@@ -447,9 +447,9 @@ async function finalizeMultiItemOrder(orderNumber: string, items: OrderItemEntry
   // preserve the bold product names so a humanized rewrite keeps the list
   // instead of folding it back into one comma-joined sentence.
   await sendReply(phone, confirmedIntro, { preserve: extractBoldTerms(confirmedIntro) });
-  // Address/NIF next; the proforma + payment follow once they're in
-  // (sendProformaAndAskPayment, called from orderProfile.service.ts).
-  await startOrderProfileCapture(phone, orderNumber);
+  // Installation services per part next, then address/NIF; the proforma +
+  // payment follow once those are in (sendProformaAndAskPayment).
+  await startServiceOffers(phone, orderNumber);
 
   logger.info(`[ADMIN STOCK][BASKET] Order ${orderNumber} stock settled — ${available.length} available, ${declined.length} declined; collecting customer details`);
 }
@@ -788,7 +788,7 @@ export async function confirmStockAndFinalizeOrder(orderNumber: string): Promise
   const firstName = customer?.name?.split(' ')[0] || 'Cliente';
   const messages = await resolveMessages(phone);
   await sendReply(phone, messages.agent.stockConfirmedIntro([order.product_name], firstName));
-  await startOrderProfileCapture(phone, orderNumber);
+  await startServiceOffers(phone, orderNumber);
 }
 
 /**

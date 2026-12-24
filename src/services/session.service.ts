@@ -378,3 +378,25 @@ export async function appendChatMessage(phone: string, direction: 'in' | 'out', 
     }
   }
 }
+
+/**
+ * Installation services offered per part once stock is settled
+ * (serviceOffer.service.ts): the order and, in order, every available part
+ * that still has a service question to answer. queue[0] is the question
+ * currently on the customer's screen.
+ */
+export interface PendingServiceOffer {
+  orderNumber: string;
+  queue: Array<{
+    itemId: number | null; // null = a single-product order
+    productName: string;
+    services: Array<{ id: number; name: string; price: number }>;
+  }>;
+}
+
+export const savePendingServiceOffer = (phone: string, offer: PendingServiceOffer): Promise<void> =>
+  setJSON(`svcOffer:${phone}`, offer);
+
+export const getPendingServiceOffer = (phone: string): Promise<PendingServiceOffer | null> => getJSON(`svcOffer:${phone}`);
+
+export const clearPendingServiceOffer = (phone: string): Promise<void> => deleteKey(`svcOffer:${phone}`);

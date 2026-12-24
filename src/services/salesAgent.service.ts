@@ -12,11 +12,7 @@ import {
   type Product,
   isCatalogVehicle,
 } from '../models/product.model.js';
-import {
-  getMatchingServicesByCategory,
-  getServiceById,
-  serviceCoversCategory,
-} from '../models/service.model.js';
+import { getMatchingServicesByCategory } from '../models/service.model.js';
 import {
   createMultiItemOrder,
   createOrder,
@@ -24,7 +20,6 @@ import {
   getOrderAmount,
   getOrderByNumber,
   type MultiItemDraft,
-  type OrderServiceSnapshot,
 } from '../models/order.model.js';
 import {
   getOrCreateActiveConversation,
@@ -36,6 +31,7 @@ import {
 import { createAlert } from '../models/alert.model.js';
 import * as vehicleService from './vehicle.service.js';
 import * as productService from './product.service.js';
+import { applyServiceChoice } from './serviceOffer.service.js';
 import * as paymentService from './payment.service.js';
 import * as sessionService from './session.service.js';
 import * as validationService from './validation.service.js';
@@ -126,7 +122,7 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
      5) Keep going until basket_select_item / basket_skip_item returns readyToOrder: true (remaining_parts is empty).
      6) THEN call create_order ONCE passing all selected offer_id(s) together so ONE combined stock confirmation goes to the admin.
      7) If the customer cancels or changes their whole request mid-basket, call cancel_basket before doing anything else.
-   - When the customer taps a product button/list row you receive "[SELECTED_OFFER_ID: <id>] <name>". If a basket is active, the system has ALREADY recorded that pick and adds a [SYSTEM NOTE] with the result: do NOT call basket_select_item for it — follow the note (continue with nextPart, or call create_order when readyToOrder is true). Without a basket, it is a single-product pick: call create_order. In both cases, if a [SYSTEM NOTE] lists installation services, follow rule 6a before create_order.
+   - When the customer taps a product button/list row you receive "[SELECTED_OFFER_ID: <id>] <name>". If a basket is active, the system has ALREADY recorded that pick and adds a [SYSTEM NOTE] with the result: do NOT call basket_select_item for it — follow the note (continue with nextPart, or call create_order when readyToOrder is true). Without a basket, it is a single-product pick: call create_order.
    - If the customer names a part to drop ("skip the air filter", "only these 2"), call basket_skip_item for each part to drop, then create_order once readyToOrder is true.
    - Inside a basket, join_waitlist and submit_supplier_inquiry remove that part from the basket by themselves (their result shows the updated basket).
    - ALWAYS pass vehicle_make, vehicle_model and vehicle_year to search_catalog for the vehicle the part is for (one from LIVE_STATE_SNAPSHOT vehicles, or the one just saved), so only parts that fit it are shown. If the customer has several vehicles and it is unclear which, ask first. If save_vehicle_manual failed, do NOT search: resolve the vehicle first. Only universal items (engine oil, grease, tools) may be searched without a vehicle.
@@ -142,20 +138,14 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
    - If search_catalog finds nothing in the chosen part_type, offer via reply_buttons: "Switch part type" (then re-ask part type via reply_list) and either "Join waitlist" (only if outOfStockMatch exists — call join_waitlist on confirmation) or "Check with suppliers" (when nothing matched at all — call submit_supplier_inquiry on confirmation).
    - AFTER an order exists, an item the team marks unavailable is handled by the system (it sends the customer its own alternatives list / waitlist buttons). NEVER search alternatives or create a new order for it yourself — pass the customer's answer on with answer_pending_choice (rule 11).
 6. Order Creation:
-   - Single product: once customer selects the item, IMMEDIATELY call create_order passing its exact offer_id (NOT list index 1/2/3!) from search_catalog — unless a [SYSTEM NOTE] lists installation services: then ask rule 6a first.
+   - Single product: once customer selects the item, IMMEDIATELY call create_order passing its exact offer_id (NOT list index 1/2/3!) from search_catalog.
    - Multi-product: keep track of the selected offer_id(s) as the customer picks one by one; once all requested products are resolved, call create_order ONCE with ALL selected offer_id(s) together.
    - NEVER ask for Individual/Company, NIF, Address, or Payment Method BEFORE create_order + admin stock confirmation! Those are collected automatically after the admin confirms stock.
    - When create_order returns messageAlreadySentToCustomer: true, do NOT send a duplicate "order created / checking stock" message.
    - An older unpaid order does NOT block a new purchase: search, let them choose, and call create_order for the new items as usual (the old order stays open and can still be paid). Never say an order is created or being created unless create_order succeeded on this turn.
    - An order with status stock_unavailable is CLOSED. It never blocks a new order, even for the same part: if search_catalog now returns that part in stock, it IS available — offer it and call create_order when they pick it. Never tell the customer it is still unavailable because of that old order.
-6a. Installation Services (optional add-on, offered ONCE per order):
-   - When a [SYSTEM NOTE] lists services for the chosen part(s) (or the part's search result showed services_available > 0 — then call search_services with its service_category first), ask ONE question before create_order, with the service name and price in AOA:
-     * One part: reply_buttons with up to 2 services, id "add_service_<service_id>_offer_<offer_id>", plus id "no_service_offer_<offer_id>" (title "Só a peça" / "Part only").
-     * Several parts: reply_list with one row per service, id "add_service_<service_id>_offer_<offer_id>", plus a last row id "no_service" ("Sem serviço" / "No service").
-   - Tap "[tap_id: add_service_<S>_offer_<O>]" → call create_order with product_ids [<O>] (ignored in a basket) and services [{ offer_id: <O>, service_id: <S> }]. If the customer asks in words for more than one service, pass each one.
-   - Tap "no_service…" or a clear "no" → call create_order without services.
-   - NEVER attach a service the customer did not accept, never ask twice, and never invent a service_id or price.
-7. Customer Details & Proforma: ONLY when LIVE_STATE_SNAPSHOT shows an order with status 'awaiting_customer_details'. The system has already sent the first question when stock was confirmed; you own every step after it:
+6a. Installation Services: the SYSTEM offers them, one question per part, AFTER the supplier confirms stock (pending_choice service_pick). NEVER offer, list or ask about installation services before or during create_order, and never send add_service buttons yourself. If the customer asks about installation before ordering, say they will be asked for each part once the supplier confirms stock. A customer who wants ONLY a service (no part) can still be helped with search_services.
+7. Customer Details & Proforma: ONLY when LIVE_STATE_SNAPSHOT shows an order with status 'awaiting_customer_details' and pending_choice is not service_pick (the per-part service questions come first). The system sends the first details question itself; you own every step after it:
    - [tap_id: order_profile_use_saved] → the saved type/NIF/address are kept: call send_proforma_and_payment_options straight away.
    - [tap_id: order_profile_edit] → ask Individual or Company via reply_buttons, then collect the details again.
    - [tap_id: customer_type_individual] / [tap_id: customer_type_company] → save_customer_profile with that customer_type.
@@ -168,7 +158,7 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
 10. Off-Script Questions Mid-Flow: Answer delivery, pricing, OEM vs. Aftermarket, compatibility, or order-status questions truthfully using tools, then smoothly return to the active step's buttons/list.
    - "How does this work?" → explain the steps briefly with reply_text: tell us the part → we show options that fit your vehicle → you pick → we confirm stock with the supplier → you choose installation services per part if any → delivery details → proforma → payment (bank transfer, Multicaixa Express or Mobile POS) → invoice and delivery.
 11. pending_choice: when LIVE_STATE_SNAPSHOT.pending_choice is not null, the system has already sent the customer a list/buttons (a vehicle read from their document photo, an alternative pick, alternatives-or-waitlist, waitlist opt-in, or restock re-order).
-   - Taps on the alternatives list, the alternatives/waitlist buttons, the waitlist opt-in buttons and the restock buttons are handled by the system before you see them. If the message answers the pending choice in words ("the second one", "sim", "lista de espera", "não obrigado") or with a [tap_id: …] — IMMEDIATELY call answer_pending_choice. Never just say "noted" or "the team will confirm" instead. For alternative_pick, option_number is the row number (a skip row, if pending_choice lists one, is the last row). The system then sends the next message itself: do NOT send another reply — EXCEPT vehicle_confirm, where the tool result says what to do next and you write the reply.
+   - Taps on the alternatives list, the alternatives/waitlist buttons, the waitlist opt-in buttons, the restock buttons and the installation service questions are handled by the system before you see them. If the message answers the pending choice in words ("the second one", "sim", "lista de espera", "não obrigado") or with a [tap_id: …] — IMMEDIATELY call answer_pending_choice. Never just say "noted" or "the team will confirm" instead. For alternative_pick, option_number is the row number (a skip row, if pending_choice lists one, is the last row). For service_pick, option_number is the service's number in pending_choice; choice "no" means part only; a plain "yes" with a single service means that service. The system then sends the next message itself: do NOT send another reply — EXCEPT vehicle_confirm, where the tool result says what to do next and you write the reply.
    - If they ask a question instead, answer briefly with reply_text, then ask them to pick from the options already sent.
    - NEVER call search_catalog, start_basket or create_order for that item.`;
 
@@ -416,25 +406,13 @@ const TOOLS: Anthropic.Tool[] = [
   {
     name: 'create_order',
     description:
-      'Creates an order in PostgreSQL for one or more product_supplier offer IDs, moves it to awaiting_stock_confirmation, and notifies admins. Pass services only for services the customer explicitly accepted.',
+      'Creates an order in PostgreSQL for one or more product_supplier offer IDs, moves it to awaiting_stock_confirmation, and notifies admins. Installation services are not part of it: the system offers them per part after stock is confirmed.',
     input_schema: {
       type: 'object',
       properties: {
         product_ids: { type: 'array', items: { type: 'number' } },
         part_type: { type: 'string' },
         search_query: { type: 'string' },
-        services: {
-          type: 'array',
-          description: 'Services the customer accepted, at most one per offer: { offer_id, service_id } (service_id from search_services).',
-          items: {
-            type: 'object',
-            properties: {
-              offer_id: { type: 'number' },
-              service_id: { type: 'number' },
-            },
-            required: ['offer_id', 'service_id'],
-          },
-        },
       },
       required: ['product_ids'],
     },
@@ -512,7 +490,8 @@ const TOOLS: Anthropic.Tool[] = [
     description:
       'Records the customer\'s answer to the buttons/list the system already sent for LIVE_STATE_SNAPSHOT.pending_choice ' +
       '(the system knows which offer it is). alternative_pick: choice "option" with option_number = the row number ' +
-      '(from tap_id option_N, or the number they typed; if the list has a skip row it is the LAST row), or choice "no" to skip (only when there is a skip row). ' +
+      '(the number they typed or said; if the list has a skip row it is the LAST row), or choice "no" to skip (only when there is a skip row). ' +
+      'service_pick: choice "option" with option_number = the service number listed in pending_choice, "yes" when only one service is listed, "no" = part only. ' +
       'alternatives_or_waitlist: "yes" = show alternatives, "no" = join the waitlist. ' +
       'waitlist_opt_in / restock_reorder: "yes" or "no". The system sends the follow-up message itself. ' +
       'vehicle_confirm (vehicle read from a document photo): "yes" keeps it, "no" removes it — for this one YOU write the next reply.',
@@ -564,7 +543,8 @@ type PendingChoice =
     }
   | { kind: 'alternatives_or_waitlist'; offer: Offer<typeof sessionService.getPendingStockUnavailableOffer>; description: string }
   | { kind: 'waitlist_opt_in'; offer: Offer<typeof sessionService.getPendingWaitlistOffer>; description: string }
-  | { kind: 'restock_reorder'; offer: Offer<typeof sessionService.getPendingRestockOrderOffer>; description: string };
+  | { kind: 'restock_reorder'; offer: Offer<typeof sessionService.getPendingRestockOrderOffer>; description: string }
+  | { kind: 'service_pick'; offer: Offer<typeof sessionService.getPendingServiceOffer>; description: string };
 
 /**
  * Finds the pending choice to answer, if any. A vehicle read from a photo
@@ -572,19 +552,30 @@ type PendingChoice =
  * an open alternatives list first, a restock offer last.
  */
 async function getPendingChoice(phone: string): Promise<PendingChoice | null> {
-  const [vehicleConfirm, alternativeOffer, options, stockUnavailableOffer, waitlistOffer, restockOffer] = await Promise.all([
+  const [vehicleConfirm, alternativeOffer, options, stockUnavailableOffer, waitlistOffer, restockOffer, serviceOffer] = await Promise.all([
     sessionService.getPendingVehicleConfirm(phone),
     sessionService.getPendingAlternativeOffer(phone),
     sessionService.getPendingOptions(phone),
     sessionService.getPendingStockUnavailableOffer(phone),
     sessionService.getPendingWaitlistOffer(phone),
     sessionService.getPendingRestockOrderOffer(phone),
+    sessionService.getPendingServiceOffer(phone),
   ]);
   if (vehicleConfirm) {
     return {
       kind: 'vehicle_confirm',
       offer: vehicleConfirm,
       description: `vehicle_confirm: vehicle read from their document photo (${vehicleConfirm.description}), already saved; Sim/Não buttons already sent`,
+    };
+  }
+  // The per-part installation service question (stock already confirmed).
+  if (serviceOffer?.queue.length) {
+    const current = serviceOffer.queue[0];
+    const list = current.services.map((s, i) => `${i + 1}. ${s.name} (${s.price} AOA)`).join('; ');
+    return {
+      kind: 'service_pick',
+      offer: serviceOffer,
+      description: `service_pick for order ${serviceOffer.orderNumber}: installation for ${current.productName} — ${list}; or part only (buttons/list already sent)`,
     };
   }
   // The list's options expire with the offer; without them a pick can't be resolved.
@@ -655,6 +646,14 @@ async function answerPendingChoice(
     case 'restock_reorder':
       if (choice === 'option') return false;
       return productService.processRestockOrderChoice(phone, choice, pending.offer);
+    case 'service_pick': {
+      const services = pending.offer.queue[0]?.services ?? [];
+      if (choice === 'no') return applyServiceChoice(phone, null);
+      const index = choice === 'yes' && services.length === 1 ? 0 : (optionNumber ?? 0) - 1;
+      const service = services[index];
+      if (!service) return false;
+      return applyServiceChoice(phone, service.id);
+    }
   }
 }
 
@@ -765,94 +764,6 @@ function getToolsForState(state: ConversationState, hasPendingChoice: boolean): 
   return filtered.map((tool, index) =>
     index === filtered.length - 1 ? { ...tool, cache_control: { type: 'ephemeral' } } : tool
   );
-}
-
-/**
- * Adds `services_available` (active services covering the product's
- * service_category) to each search result, so the agent knows when an
- * installation service can be offered before create_order. One lookup per
- * distinct category.
- */
-async function withServiceCounts<T extends { service_category?: string | null }>(
-  offers: T[]
-): Promise<Array<T & { services_available: number }>> {
-  const categories = [...new Set(offers.map((o) => o.service_category).filter((c): c is string => !!c))];
-  const counts = new Map<string, number>();
-  await Promise.all(
-    categories.map(async (c) => counts.set(c, (await getMatchingServicesByCategory(c)).length))
-  );
-  return offers.map((o) => ({
-    ...o,
-    services_available: o.service_category ? counts.get(o.service_category) ?? 0 : 0,
-  }));
-}
-
-/**
- * For offers about to be ordered, lists the active services that cover each
- * one's service_category (up to 3 cheapest per offer) as a SYSTEM NOTE that
- * tells Claude to offer them once before create_order. Returns null when no
- * offer has a matching service, so the order goes ahead as before.
- */
-async function buildServiceOfferNote(offerIds: number[]): Promise<string | null> {
-  const lines: string[] = [];
-  for (const offerId of [...new Set(offerIds)]) {
-    const product = await getProductById(offerId);
-    if (!product?.service_category) continue;
-    const services = (await getMatchingServicesByCategory(product.service_category)).slice(0, 3);
-    for (const s of services) {
-      lines.push(
-        `offer ${offerId} (${product.name}) → service_id ${s.id}: ${s.service_name}, ${Number(s.service_base_price)} AOA`
-      );
-    }
-  }
-  if (!lines.length) return null;
-  return (
-    `\n[SYSTEM NOTE — not from the customer: optional installation services exist for the chosen part(s):\n${lines.join('\n')}\n` +
-    `Before create_order, offer them ONCE (rule 6a). Do NOT add a service the customer has not accepted.]`
-  );
-}
-
-/** `error` is set when the services are invalid; the order must not be created then. */
-type AcceptedServices = { byOffer: Map<number, OrderServiceSnapshot>; error?: string };
-
-/**
- * Validates create_order's `services` ({ offer_id, service_id }[]) against
- * the order's products and snapshots each accepted service's name and base
- * price. Each service must exist, be active and cover the product's
- * service_category; one service per offer. Prices always come from the DB,
- * never from the model.
- */
-async function resolveAcceptedServices(raw: unknown, products: Product[]): Promise<AcceptedServices> {
-  const byOffer = new Map<number, OrderServiceSnapshot>();
-  if (raw == null) return { byOffer };
-  if (!Array.isArray(raw)) return { byOffer, error: 'services must be an array of { offer_id, service_id }.' };
-
-  for (const entry of raw) {
-    const offerId = Number((entry as any)?.offer_id);
-    const serviceId = Number((entry as any)?.service_id);
-    if (!Number.isInteger(offerId) || !Number.isInteger(serviceId)) {
-      return { byOffer, error: 'Each service needs a numeric offer_id and service_id.' };
-    }
-    const product = products.find((p) => p.id === offerId);
-    if (!product) {
-      return { byOffer, error: `Service ${serviceId} is attached to offer ${offerId}, which is not in this order.` };
-    }
-    if (byOffer.has(offerId)) {
-      return { byOffer, error: `Offer ${offerId} already has a service; attach at most one service per item.` };
-    }
-    const service = await getServiceById(serviceId);
-    if (!service || !service.active) {
-      return { byOffer, error: `Service ${serviceId} not found or inactive. Use a service_id from search_services.` };
-    }
-    if (!serviceCoversCategory(service.service_category, product.service_category ?? '')) {
-      return {
-        byOffer,
-        error: `Service "${service.service_name}" (${service.service_category}) does not apply to "${product.name}" (${product.service_category ?? 'no category'}). Call search_services with the product's service_category.`,
-      };
-    }
-    byOffer.set(offerId, { name: service.service_name, price: Number(service.service_base_price) });
-  }
-  return { byOffer };
 }
 
 /** Deletes the last search's offers and out-of-stock match (and the offers' timestamp). */
@@ -1855,7 +1766,7 @@ async function executeTool(
         return {
           inStockCount: mapped.length,
           // Claude gets photo_count, not the URL list (that stays in the offer cache).
-          products: (await withServiceCounts(mapped)).map(({ image_urls, ...o }) => ({
+          products: mapped.map(({ image_urls, ...o }) => ({
             ...o,
             photo_count: image_urls.length,
           })),
@@ -2008,21 +1919,18 @@ async function executeTool(
         products.push(p);
       }
 
-      const accepted = await resolveAcceptedServices(input.services, products);
-      if (accepted.error) return { ok: false, error: accepted.error };
-
       const orderNumber = await generateOrderNumber();
       const partType = normalizePartType(input.part_type) ?? basket?.part_type ?? null;
       const searchQuery = input.search_query ? String(input.search_query) : null;
 
       if (products.length === 1) {
-        await createOrder(orderNumber, phone, products[0], partType, searchQuery, accepted.byOffer.get(products[0].id!) ?? null);
+        await createOrder(orderNumber, phone, products[0], partType, searchQuery, null);
       } else {
         const drafts: MultiItemDraft[] = products.map((p) => {
           const matchedBasketItem = basket?.selected_items.find((i) => i.offer_id === p.id);
           return {
             product: p,
-            service: accepted.byOffer.get(p.id!) ?? null,
+            service: null,
             query: matchedBasketItem?.part ?? searchQuery ?? p.name,
           };
         });
@@ -2107,6 +2015,13 @@ async function executeTool(
       }
       if (order.status === 'awaiting_stock_confirmation') {
         return { ok: false, error: 'Order is still awaiting admin stock confirmation. Do not send proforma or payment options yet.' };
+      }
+      const serviceQuestion = await sessionService.getPendingServiceOffer(phone);
+      if (serviceQuestion?.orderNumber === orderNumber && serviceQuestion.queue.length) {
+        return {
+          ok: false,
+          error: `The installation service question for ${serviceQuestion.queue[0].productName} is still open. Ask the customer to answer it first (pending_choice service_pick).`,
+        };
       }
       // The proforma prints the customer's saved details, so they must be complete.
       const profile = await getCustomerByPhone(phone);
@@ -2244,32 +2159,20 @@ export async function handleInboundWithSalesAgent(
   try {
     // A tapped product inside a basket is unambiguous, so code records it
     // before Claude runs (Claude kept filing picks under the wrong part or
-    // not at all) and tells Claude the result. When the pick completes what
-    // will be ordered (a single product, or the basket's last part), the
-    // matching installation services are listed too, since Claude cannot see
-    // the earlier search results on this turn.
+    // not at all) and tells Claude the result. Installation services are not
+    // offered here: the system asks per part once stock is confirmed.
     const pickedOffer = userContent.match(/^\[SELECTED_OFFER_ID: (\d+)\]/);
     if (pickedOffer) {
-      // Offers that are about to become an order on this turn, if any.
-      let orderReadyIds: number[] = [];
       const basket = await getJSON<PendingBasket>(`ai_basket:${phone}`);
       if (basket) {
         const pick = await recordBasketPick(phone, Number(pickedOffer[1]));
         logger.info(`[BASKET] ${phone} tap offer ${pickedOffer[1]} → ${JSON.stringify(pick).slice(0, 300)}`);
         if (pick.ok) {
-          if (pick.readyToOrder) {
-            const updated = await getJSON<PendingBasket>(`ai_basket:${phone}`);
-            orderReadyIds = updated?.selected_items.map((i) => i.offer_id) ?? [];
-          }
           userContent +=
             `\n[SYSTEM NOTE — not from the customer: this pick is already recorded in the basket: ${JSON.stringify(pick)}. ` +
             `Do NOT call basket_select_item for it. ${pick.readyToOrder ? 'Every part is resolved: create_order is next.' : 'Continue with nextPart.'}]`;
         }
-      } else {
-        orderReadyIds = [Number(pickedOffer[1])];
       }
-      const serviceNote = orderReadyIds.length ? await buildServiceOfferNote(orderReadyIds) : null;
-      if (serviceNote) userContent += serviceNote;
     }
 
     // A "📷 Mais fotos" tap is unambiguous too: code sends the extra photos
