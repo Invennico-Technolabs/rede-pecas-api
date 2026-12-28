@@ -4,7 +4,7 @@ interface PaymentMethodCopy {
   instructions: (orderNumber: string, amount: string) => string;
 }
 
-interface Messages {
+export interface Messages {
   common: {
     accountInactive: () => string;
     // Sent when the AI assistant can't answer (switched off, budget used up,
@@ -234,9 +234,39 @@ interface Messages {
       address: string
     ) => string;
     inactiveCustomerAttempt: (name: string, phone: string) => string;
-    agentUnavailable: (name: string, phone: string, reason: string) => string;
+    agentUnavailable: (name: string, phone: string, reason: AgentUnavailableReason) => string;
+    supplierInquiry: (name: string, phone: string, vehicle: string, query: string, details: string) => string;
+    aiBudgetAlert: (threshold: number, spend: string, budget: string, month: string) => string;
+    /** Titles and one-line details that fill the `admin_general_alert` template. */
+    alertTitles: {
+      inPersonPayment: string;
+      orderStatus: string;
+      supplierInquiry: string;
+      inactiveCustomer: string;
+      agentUnavailable: string;
+      aiBudget: string;
+    };
+    reminderDetail: (customerName: string) => string;
+    inactiveCustomerDetail: () => string;
+    agentUnavailableDetail: (reason: AgentUnavailableReason) => string;
   };
 }
+
+/** Why the AI assistant couldn't answer a customer. */
+export type AgentUnavailableReason = 'switched_off' | 'budget_used' | 'ai_error';
+
+const AGENT_UNAVAILABLE_REASONS: Record<'pt' | 'en', Record<AgentUnavailableReason, string>> = {
+  pt: {
+    switched_off: 'a IA está desligada no painel admin',
+    budget_used: 'o orçamento mensal da IA esgotou',
+    ai_error: 'erro da IA',
+  },
+  en: {
+    switched_off: 'AI is switched off in the admin panel',
+    budget_used: 'the monthly AI budget is used up',
+    ai_error: 'an AI error',
+  },
+};
 
 const pt: Messages = {
   /**
@@ -670,8 +700,30 @@ const pt: Messages = {
       `Por favor entre em contacto com o cliente para reativar a conta se apropriado.`,
     agentUnavailable: (name, phone, reason) =>
       `🤖 *ASSISTENTE IA INDISPONÍVEL*\n\n` +
-      `O cliente *${name}* (${phone}) enviou uma mensagem, mas o assistente IA não conseguiu responder (${reason}).\n\n` +
+      `O cliente *${name}* (${phone}) enviou uma mensagem, mas o assistente IA não conseguiu responder (${AGENT_UNAVAILABLE_REASONS.pt[reason]}).\n\n` +
       `Por favor responda ao cliente directamente no WhatsApp.`,
+    supplierInquiry: (name, phone, vehicle, query, details) =>
+      `🔍 *PEDIDO A FORNECEDORES*\n\n` +
+      `Cliente: ${name} (${phone})\n` +
+      `Viatura: ${vehicle}\n` +
+      `Pedido: ${query}\n` +
+      `Detalhes: ${details}`,
+    aiBudgetAlert: (threshold, spend, budget, month) =>
+      threshold >= 100
+        ? `🚨 Limite do orçamento mensal da IA atingido (${spend} / ${budget} USD em ${month}). A IA fica em pausa até ao próximo mês ou até o orçamento ser aumentado.`
+        : `⚠️ A utilização mensal da IA chegou a ${threshold}% (${spend} / ${budget} USD em ${month}).`,
+    alertTitles: {
+      inPersonPayment: 'Pagamento presencial solicitado',
+      orderStatus: 'Cliente pede o estado do pedido',
+      supplierInquiry: 'Pedido a fornecedores',
+      inactiveCustomer: 'Mensagem de cliente inactivo',
+      agentUnavailable: 'Assistente IA indisponível',
+      aiBudget: 'Orçamento da IA',
+    },
+    reminderDetail: (customerName) => `Lembrete · ${customerName} está à espera há 5 minutos`,
+    inactiveCustomerDetail: () => 'O cliente enviou uma mensagem, mas a conta está inactiva. Contacte o cliente para a reactivar, se apropriado.',
+    agentUnavailableDetail: (reason) =>
+      `O assistente IA não conseguiu responder (${AGENT_UNAVAILABLE_REASONS.pt[reason]}). Responda ao cliente directamente no WhatsApp.`,
   },
 };
 
@@ -1109,15 +1161,37 @@ const en: Messages = {
       `Please contact the customer to reactivate their account if appropriate.`,
     agentUnavailable: (name, phone, reason) =>
       `🤖 *AI ASSISTANT UNAVAILABLE*\n\n` +
-      `Customer *${name}* (${phone}) sent a message, but the AI assistant couldn't answer (${reason}).\n\n` +
+      `Customer *${name}* (${phone}) sent a message, but the AI assistant couldn't answer (${AGENT_UNAVAILABLE_REASONS.en[reason]}).\n\n` +
       `Please reply to the customer directly on WhatsApp.`,
+    supplierInquiry: (name, phone, vehicle, query, details) =>
+      `🔍 *SUPPLIER INQUIRY*\n\n` +
+      `Customer: ${name} (${phone})\n` +
+      `Vehicle: ${vehicle}\n` +
+      `Requested: ${query}\n` +
+      `Details: ${details}`,
+    aiBudgetAlert: (threshold, spend, budget, month) =>
+      threshold >= 100
+        ? `🚨 AI monthly budget limit reached (${spend} / ${budget} USD for ${month}). AI calls are paused until next month or a budget increase.`
+        : `⚠️ AI monthly usage reached ${threshold}% (${spend} / ${budget} USD for ${month}).`,
+    alertTitles: {
+      inPersonPayment: 'In-person payment requested',
+      orderStatus: 'Customer asked for order status',
+      supplierInquiry: 'Supplier inquiry',
+      inactiveCustomer: 'Message from an inactive customer',
+      agentUnavailable: 'AI assistant unavailable',
+      aiBudget: 'AI budget',
+    },
+    reminderDetail: (customerName) => `Reminder · ${customerName} has been waiting 5 minutes`,
+    inactiveCustomerDetail: () => 'The customer sent a message, but their account is inactive. Contact them to reactivate it if appropriate.',
+    agentUnavailableDetail: (reason) =>
+      `The AI assistant could not answer (${AGENT_UNAVAILABLE_REASONS.en[reason]}). Reply to the customer directly on WhatsApp.`,
   },
 };
 
 /**
  * Fixed, locale-independent message set used for paths that are
- * deliberately not customer-locale-aware (admin panel/admin-push
- * messages and the supplier delivery notice).
+ * deliberately not customer-locale-aware (the supplier delivery notice and
+ * in-panel alerts). WhatsApp pushes to admins use each admin's own locale.
  */
 export const t: Messages = en;
 

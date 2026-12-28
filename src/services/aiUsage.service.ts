@@ -14,6 +14,7 @@ import {
   type AiCreditBalance,
 } from '../models/aiCredit.model.js';
 import { notifyAdminsWithTemplate } from './whatsapp.service.js';
+import { getMessages } from '../i18n/messages.js';
 import { getAiSettings } from './aiSettings.service.js';
 import { ceilToHour, floorToHour, getBilledCost, isBillingAvailable } from './anthropicBilling.service.js';
 
@@ -131,18 +132,15 @@ export async function recordAiUsage(params: {
       const claimed = await claimBudgetAlert(monthKey, threshold, spendUsd, budgetUsd);
       if (!claimed) continue;
 
-      const isHardCap = threshold >= 100;
-      const alertMsg = isHardCap
-        ? `🚨 AI monthly budget limit reached (${spendUsd.toFixed(2)} / ${budgetUsd.toFixed(2)} USD for ${monthKey}). AI calls are paused until next month or a budget increase.`
-        : `⚠️ AI monthly usage reached ${threshold}% (${spendUsd.toFixed(2)} / ${budgetUsd.toFixed(2)} USD for ${monthKey}).`;
+      const alertArgs = [threshold, spendUsd.toFixed(2), budgetUsd.toFixed(2), monthKey] as const;
 
-      await createAlert('ai_budget_alert', null, alertMsg);
+      await createAlert('ai_budget_alert', null, getMessages('en').admin.aiBudgetAlert(...alertArgs));
       await notifyAdminsWithTemplate(
-        {
+        ({ admin: m }) => ({
           templateName: 'admin_general_alert',
-          bodyParams: ['AI Budget Alert', `${threshold}% (${monthKey})`, alertMsg],
-          fallbackText: alertMsg,
-        },
+          bodyParams: [m.alertTitles.aiBudget, `${threshold}% (${monthKey})`, m.aiBudgetAlert(...alertArgs)],
+          fallbackText: m.aiBudgetAlert(...alertArgs),
+        }),
         'AI budget alert'
       );
     }

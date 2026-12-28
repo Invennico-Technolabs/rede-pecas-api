@@ -5,6 +5,7 @@ import { getAllAdmins } from '../models/adminUser.model.js';
 import { appendChatMessage } from './session.service.js';
 import { getString, setString } from './cache.service.js';
 import { resolveCatalogImagePath } from './storage.service.js';
+import { getMessages, type Messages } from '../i18n/messages.js';
 
 const WHATSAPP_API_URL = `${config.whatsapp.graphApiUrl}/${config.whatsapp.phoneNumberId}/messages`;
 
@@ -454,27 +455,49 @@ export async function sendWhatsAppCarousel(
   return response.json();
 }
 
+// WhatsApp Manager offers no way to add a second language to a template, so the
+// Portuguese version of each one is its own template, named with a "_pt" suffix.
+const TEMPLATE_NAME_SUFFIX = { pt: '_pt', en: '' } as const;
+const TEMPLATE_LANGUAGE_CODES = { pt: 'pt_PT', en: 'en' } as const;
+
+const TEMPLATE_PARAM_LIMIT = 500;
+
+/**
+ * Makes a value safe as a template variable: one line (no line breaks, tabs
+ * or runs of spaces), never empty, and short enough that the filled-in body
+ * stays under WhatsApp's 1024 characters.
+ */
+function cleanTemplateParam(text: string): string {
+  const chars = [...text.replace(/\s+/g, ' ').trim()];
+  if (!chars.length) return '-';
+  return chars.length > TEMPLATE_PARAM_LIMIT ? chars.slice(0, TEMPLATE_PARAM_LIMIT - 1).join('') + '…' : chars.join('');
+}
+
 export interface WhatsAppTemplateOptions {
+  /** English template name; the Portuguese one is derived from it. */
   templateName: string;
-  languageCode?: string;
   bodyParams?: string[];
   headerMedia?: { type: 'image' | 'document'; id?: string; link?: string };
   buttonPayloads?: string[];
+  /** One-time code for an Authentication template's "Copy code" button. */
+  copyCode?: string;
   fallbackText?: string;
   fallbackButtons?: { titles: string[]; ids: string[] };
 }
 
 /**
  * Sends a Meta WhatsApp template message (Utility / Authentication) so
- * proactive admin alerts work outside the 24-hour customer-service window.
+ * proactive messages (admin alerts, customer restock notices) work outside the 24-hour customer-service window.
  * If Meta rejects the template (e.g., template not yet approved) and a
  * fallbackText is provided, falls back to free-form message/buttons so dev
  * and staging remain operational.
  */
 export async function sendWhatsAppTemplate(
   phone: string,
-  opts: WhatsAppTemplateOptions
+  opts: WhatsAppTemplateOptions,
+  locale: 'pt' | 'en'
 ): Promise<any> {
+  const templateName = `${opts.templateName}${TEMPLATE_NAME_SUFFIX[locale]}`;
   const components: any[] = [];
 
   if (opts.headerMedia) {
@@ -494,7 +517,7 @@ export async function sendWhatsAppTemplate(
   if (opts.bodyParams?.length) {
     components.push({
       type: 'body',
-      parameters: opts.bodyParams.map((text) => ({ type: 'text', text })),
+      parameters: opts.bodyParams.map((text) => ({ type: 'text', text: cleanTemplateParam(text) })),
     });
   }
 
@@ -509,18 +532,28 @@ export async function sendWhatsAppTemplate(
     });
   }
 
+  // Meta turns the "Copy code" button into a URL button that takes the code as text.
+  if (opts.copyCode) {
+    components.push({
+      type: 'button',
+      sub_type: 'url',
+      index: '0',
+      parameters: [{ type: 'text', text: opts.copyCode }],
+    });
+  }
+
   const body = {
     messaging_product: 'whatsapp',
     to: phone,
     type: 'template',
     template: {
-      name: opts.templateName,
-      language: { code: opts.languageCode || 'en' },
+      name: templateName,
+      language: { code: TEMPLATE_LANGUAGE_CODES[locale] },
       ...(components.length ? { components } : {}),
     },
   };
 
-  logger.debug(`[TEST-CAPTURE] template(${opts.templateName}) -> ${phone}`);
+  logger.debug(`[TEST-CAPTURE] template(${templateName}) -> ${phone}`);
 
   try {
     const response = await fetch(WHATSAPP_API_URL, {
@@ -534,7 +567,7 @@ export async function sendWhatsAppTemplate(
 
     if (!response.ok) {
       const error = await response.json();
-      logger.warn(`[TEMPLATE] Meta rejected template "${opts.templateName}" for ${phone}`, error);
+      logger.warn(`[TEMPLATE] Meta rejected template "${templateName}" (${TEMPLATE_LANGUAGE_CODES[locale]}) for ${phone}`, error);
       if (opts.fallbackButtons && opts.fallbackText) {
         return sendWhatsAppButtons(
           phone,
@@ -550,10 +583,10 @@ export async function sendWhatsAppTemplate(
       throw new Error(`WhatsApp API template error: ${response.status}`);
     }
 
-    await appendChatMessage(phone, 'out', opts.fallbackText || `[template:${opts.templateName}]`);
+    await appendChatMessage(phone, 'out', opts.fallbackText || `[template:${templateName}]`);
     return response.json();
   } catch (error: any) {
-    logger.warn(`[TEMPLATE] Error sending "${opts.templateName}" to ${phone}: ${error.message}`);
+    logger.warn(`[TEMPLATE] Error sending "${templateName}" to ${phone}: ${error.message}`);
     if (opts.fallbackButtons && opts.fallbackText) {
       return sendWhatsAppButtons(
         phone,
@@ -573,16 +606,17 @@ export async function sendWhatsAppTemplate(
 /**
  * Broadcasts a Meta template alert to every admin in `admin_users`
  * (using `sendWhatsAppTemplate` with automatic free-form fallback when
- * templates are not yet approved on the WABA).
+ * templates are not yet approved on the WABA). `build` runs once per admin
+ * with the messages of the alert language saved on their account.
  */
 export async function notifyAdminsWithTemplate(
-  opts: WhatsAppTemplateOptions,
+  build: (messages: Messages, locale: 'pt' | 'en') => WhatsAppTemplateOptions,
   context = 'Admin alert'
 ): Promise<void> {
   const admins = await getAllAdmins();
   for (const admin of admins) {
     try {
-      await sendWhatsAppTemplate(admin.phone, opts);
+      await sendWhatsAppTemplate(admin.phone, build(getMessages(admin.locale), admin.locale), admin.locale);
     } catch (error: any) {
       logger.error(`[ADMIN NOTIFY] ${context} failed for ${admin.phone}: ${error.message}`);
     }

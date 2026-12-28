@@ -5,6 +5,7 @@ export interface AdminUser {
   name: string;
   email: string;
   phone: string;
+  locale: 'pt' | 'en'; // language of the WhatsApp alerts this admin receives
   password_hash: string;
   reset_code_hash: string | null;
   reset_code_expires_at: Date | null;
@@ -53,10 +54,10 @@ export async function getAdminById(id: number): Promise<AdminUser | null> {
 }
 
 /**
- * Dynamically updates whichever of `name`/`email` are present in `fields` on the
+ * Dynamically updates whichever of `name`/`email`/`locale` are present in `fields` on the
  * `admin_users` row for the given id, stamping `updated_at`. No-ops if `fields` is empty.
  */
-export async function updateAdminProfile(id: number, fields: Partial<Pick<AdminUser, 'name' | 'email'>>): Promise<void> {
+export async function updateAdminProfile(id: number, fields: Partial<Pick<AdminUser, 'name' | 'email' | 'locale'>>): Promise<void> {
   const keys = Object.keys(fields);
   if (!keys.length) return;
 

@@ -13,6 +13,7 @@ import { createAlert } from '../models/alert.model.js';
 import { formatPrice, formatAddressWithMap } from '../utils/helpers.js';
 import { t, getMessages } from '../i18n/messages.js';
 import { resolveMessages, resolveLocale } from './customer.service.js';
+import { resolveAdminMessages } from './adminMessages.service.js';
 import { resetSearchSession } from './session.service.js';
 
 /**
@@ -260,9 +261,14 @@ export async function processPaymentProof(
     `Comprovativo de pagamento recebido para o pedido ${number} (${methodName}, ${formatPrice(amount)}) — cliente ${phone}.`
   );
 
-  await notifyAdminsPaymentProofReceived(number, phone, mediaId, mediaType, amount, methodName, customerName);
+  await notifyAdminsPaymentProofReceived(number, phone, mediaId, mediaType, amount, payment_method, customerName);
 
   return true;
+}
+
+/** Display name of a stored payment method id, in the given language. */
+function paymentMethodName(methodId: string, locale: 'pt' | 'en'): string {
+  return Object.values(getPaymentMethods(locale)).find((method) => method.id === methodId)?.name || methodId;
 }
 
 /**
@@ -275,22 +281,28 @@ async function notifyAdminsPaymentProofReceived(
   mediaId: string,
   mediaType: 'image' | 'document',
   amount: number,
-  methodName: string,
+  methodId: string,
   customerName: string
 ): Promise<void> {
-  const body = t.admin.paymentProofReceived(orderNumber, methodName, formatPrice(amount), customerName, customerPhone);
   await notifyAdminsWithTemplate(
-    {
-      templateName: 'admin_payment_proof_review',
+    ({ admin: m }, locale) => ({
+      // A template's header type is fixed in Meta, so photos and PDFs need one each.
+      templateName: mediaType === 'document' ? 'admin_payment_proof_review_pdf' : 'admin_payment_proof_review',
       headerMedia: { type: mediaType, id: mediaId },
-      bodyParams: [orderNumber, methodName, formatPrice(amount), `${customerName} (${customerPhone})`],
+      bodyParams: [orderNumber, paymentMethodName(methodId, locale), formatPrice(amount), `${customerName} (${customerPhone})`],
       buttonPayloads: [`admin_approve_payment_${orderNumber}`, `admin_reject_payment_${orderNumber}`],
-      fallbackText: body,
+      fallbackText: m.paymentProofReceived(
+        orderNumber,
+        paymentMethodName(methodId, locale),
+        formatPrice(amount),
+        customerName,
+        customerPhone
+      ),
       fallbackButtons: {
-        titles: [t.admin.approvePaymentButtonLabel(), t.admin.rejectPaymentButtonLabel()],
+        titles: [m.approvePaymentButtonLabel(), m.rejectPaymentButtonLabel()],
         ids: [`admin_approve_payment_${orderNumber}`, `admin_reject_payment_${orderNumber}`],
       },
-    },
+    }),
     `payment proof ${orderNumber}`
   );
 }
@@ -301,9 +313,10 @@ async function notifyAdminsPaymentProofReceived(
  * the admin, or telling them if the order was already handled.
  */
 export async function processAdminPaymentReply(adminPhone: string, buttonReplyId: string | null): Promise<void> {
+  const { admin: adminMessages } = await resolveAdminMessages(adminPhone);
   const match = buttonReplyId?.match(/^admin_(approve|reject)_payment_(.+)$/);
   if (!match) {
-    await sendWhatsAppMessage(adminPhone, t.admin.useButtonsPrompt());
+    await sendWhatsAppMessage(adminPhone, adminMessages.useButtonsPrompt());
     return;
   }
 
@@ -313,20 +326,20 @@ export async function processAdminPaymentReply(adminPhone: string, buttonReplyId
   const order = await getOrderByNumber(orderNumber);
   if (!order || order.status !== 'payment_proof_received') {
     logger.debug(`[ADMIN PAYMENT] Order ${orderNumber} already handled (status=${order?.status ?? 'not found'}) — telling ${adminPhone}`);
-    await sendWhatsAppMessage(adminPhone, t.admin.alreadyHandled(orderNumber));
+    await sendWhatsAppMessage(adminPhone, adminMessages.alreadyHandled(orderNumber));
     return;
   }
 
   if (action === 'approve') {
     const admin = await getAdminByPhone(adminPhone);
     await approveOrder(orderNumber, admin?.id ?? 0);
-    await sendWhatsAppMessage(adminPhone, t.admin.paymentApprovedAck(orderNumber));
+    await sendWhatsAppMessage(adminPhone, adminMessages.paymentApprovedAck(orderNumber));
     logger.info(`[ADMIN PAYMENT] Order ${orderNumber} approved by ${adminPhone} — invoice sent to customer`);
   } else {
     await updateOrderStatus(orderNumber, 'rejected');
     const customerMessages = await resolveMessages(order.customer_phone);
     await sendReply(order.customer_phone, customerMessages.order.rejected(orderNumber));
-    await sendWhatsAppMessage(adminPhone, t.admin.paymentRejectedAck(orderNumber));
+    await sendWhatsAppMessage(adminPhone, adminMessages.paymentRejectedAck(orderNumber));
     logger.info(`[ADMIN PAYMENT] Order ${orderNumber} rejected by ${adminPhone} — customer notified`);
   }
 }
@@ -402,21 +415,19 @@ async function notifyAgentInPersonPayment(
   const customerName = customer?.name?.split(' ')[0] || 'Cliente';
   const address = formatAddressWithMap(customer?.address, customer?.address_lat, customer?.address_lng, 'N/D');
 
-  const body = t.admin.inPersonPaymentRequested(
-    orderNumber,
-    method.name,
-    formatPrice(amount),
-    customerName,
-    customerPhone,
-    address
-  );
-
   await notifyAdminsWithTemplate(
-    {
+    ({ admin: m }, locale) => ({
       templateName: 'admin_general_alert',
-      bodyParams: ['In-Person Payment Requested', orderNumber, `${method.name} · ${formatPrice(amount)} · ${customerName} (${customerPhone})`],
-      fallbackText: body,
-    },
+      bodyParams: [m.alertTitles.inPersonPayment, orderNumber, `${paymentMethodName(method.id, locale)} · ${formatPrice(amount)} · ${customerName} (${customerPhone})`],
+      fallbackText: m.inPersonPaymentRequested(
+        orderNumber,
+        paymentMethodName(method.id, locale),
+        formatPrice(amount),
+        customerName,
+        customerPhone,
+        address
+      ),
+    }),
     `in-person payment ${orderNumber}`
   );
 }

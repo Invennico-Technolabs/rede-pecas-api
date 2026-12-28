@@ -12,7 +12,8 @@ export const changeProfile: ValidationSchema = {
   body: Joi.object().keys({
     name: Joi.string(),
     email: Joi.string().email(),
-  }).or('name', 'email'),
+    locale: Joi.string().valid('pt', 'en'),
+  }).or('name', 'email', 'locale'),
 };
 
 export const changePassword: ValidationSchema = {
