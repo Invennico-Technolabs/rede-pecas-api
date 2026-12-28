@@ -211,6 +211,16 @@ export async function setOrderItemAvailability(
 }
 
 /**
+ * Applies one stock decision to every item of a basket order that has none
+ * yet; items already decided keep their answer.
+ */
+export async function setPendingItemsAvailability(orderNumber: string, available: boolean): Promise<void> {
+  const order = await getOrderRaw(orderNumber);
+  const pending = ((order?.items || []) as OrderItemEntry[]).filter((i) => i.availabilityStatus === 'pending');
+  for (const item of pending) await setOrderItemAvailability(orderNumber, item.itemId, available);
+}
+
+/**
  * Attaches (or clears, with null) the installation service of one part:
  * a multi-item order's line item `itemId`, or — with itemId null — a
  * single-product order's own service_name/service_price columns. The order
@@ -519,9 +529,9 @@ export async function markCourtesyMessageSent(orderNumber: string): Promise<void
  * Finds `orders` still awaiting stock confirmation past `minMinutes` that
  * haven't yet triggered an admin reminder push, joined with product name and customer first name.
  */
-export async function getOrdersAwaitingAdminReminder(minMinutes: number): Promise<{ number: string; product_name: string; customer_first_name: string }[]> {
+export async function getOrdersAwaitingAdminReminder(minMinutes: number): Promise<{ number: string; items: OrderItemEntry[] | null; product_name: string; customer_first_name: string }[]> {
   const { rows } = await db.query(
-    `SELECT o.number,
+    `SELECT o.number, o.items,
             CASE
               WHEN o.items IS NOT NULL THEN
                 (o.items->0->>'productName') ||

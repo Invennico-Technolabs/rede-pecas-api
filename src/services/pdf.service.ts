@@ -298,62 +298,26 @@ export async function generateProformaPDF(
 }
 
 /**
- * Uploads a generated proforma PDF to the WhatsApp Cloud API and sends it
- * to the customer as a document message with a locale-aware caption.
+ * Uploads a generated proforma PDF to the WhatsApp Cloud API and returns its
+ * media id, to be attached to the payment question (askPaymentMethod).
  */
-export async function sendProformaWhatsApp(
-  phone: string,
-  pdfPath: string,
-  orderNumber: string,
-  locale: 'pt' | 'en' = DEFAULT_LOCALE
-): Promise<void> {
-  const API_URL = `${config.whatsapp.graphApiUrl}/${config.whatsapp.phoneNumberId}`;
-  const token = config.whatsapp.token;
+export async function uploadProformaPDF(pdfPath: string, orderNumber: string): Promise<string> {
+  const formData = new FormData();
+  formData.append('messaging_product', 'whatsapp');
+  formData.append('type', 'application/pdf');
+  formData.append('file', new Blob([fs.readFileSync(pdfPath)], { type: 'application/pdf' }), `Proforma_${orderNumber}.pdf`);
 
-  try {
-    const fileBuffer = fs.readFileSync(pdfPath);
-    const formData = new FormData();
-    formData.append('messaging_product', 'whatsapp');
-    formData.append('type', 'application/pdf');
-    formData.append('file', new Blob([fileBuffer], { type: 'application/pdf' }), `${orderNumber}.pdf`);
-
-    const uploadRes = await fetch(`${API_URL}/media`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
-      body: formData,
-    });
-
-    if (!uploadRes.ok) {
-      const uploadError = await uploadRes.json();
-      logger.error('WhatsApp PDF Media Upload Failed', uploadError);
-      throw new Error(`Media upload failed with status ${uploadRes.status}`);
-    }
-
-    const { id: mediaId } = await uploadRes.json() as any;
-
-    await fetch(`${API_URL}/messages`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        messaging_product: 'whatsapp',
-        to: phone,
-        type: 'document',
-        document: {
-          id: mediaId,
-          filename: `Proforma_${orderNumber}.pdf`,
-          caption: getMessages(locale).pdf.sendMessage.documentCaption(orderNumber),
-        },
-      }),
-    });
-
-    logger.info(`Proforma PDF sent successfully to ${phone}`);
-  } catch (error: any) {
-    logger.error(`Error sending proforma to ${phone}: ${error.message}`);
-    throw error;
+  const uploadRes = await fetch(`${config.whatsapp.graphApiUrl}/${config.whatsapp.phoneNumberId}/media`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${config.whatsapp.token}` },
+    body: formData,
+  });
+  if (!uploadRes.ok) {
+    logger.error(`Proforma upload failed for order ${orderNumber}`, await uploadRes.text());
+    throw new Error(`Proforma upload failed with status ${uploadRes.status}`);
   }
+  const { id } = (await uploadRes.json()) as { id: string };
+  return id;
 }
 
 /**

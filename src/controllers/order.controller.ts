@@ -7,23 +7,20 @@ import {
   getOrdersApproved,
   getOrdersRejected,
   getOrdersPendingStockConfirmation,
-  updateOrderStatus,
   getOrderByNumber,
   getOrderAnalytics,
   AnalyticsPeriod,
   getOrderStats,
   hideApprovedOrder,
 } from '../models/order.model.js';
-import { approveOrder } from '../services/payment.service.js';
+import { approveOrder, rejectOrder } from '../services/payment.service.js';
 import {
   confirmStockAndFinalizeOrder,
   markStockUnavailableAndOfferAlternative,
   finalizeMultiItemOrderIfComplete,
 } from '../services/product.service.js';
 import { setOrderItemAvailability } from '../models/order.model.js';
-import { resolveMessages } from '../services/customer.service.js';
 import { downloadWhatsAppMedia } from '../services/whatsapp.service.js';
-import { sendReply } from '../services/reply.service.js';
 import { getDocument, saveDocument } from '../services/storage.service.js';
 
 /**
@@ -113,13 +110,7 @@ export const reviewOrderHandler = catchAsync(async (req: Request, res: Response)
     return;
   }
 
-  await updateOrderStatus(number, 'rejected');
-
-  const order = await getOrderByNumber(number);
-  if (order) {
-    const messages = await resolveMessages(order.customer_phone);
-    await sendReply(order.customer_phone, messages.order.rejected(number));
-  }
+  await rejectOrder(number);
 
   res.status(200).json({
     success: true,
