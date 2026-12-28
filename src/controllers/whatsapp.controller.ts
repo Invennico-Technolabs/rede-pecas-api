@@ -259,21 +259,28 @@ async function processMessageFlow(
 }
 
 /**
- * The agent couldn't answer (AI switched off, monthly budget used up, or an
- * API error). Once per hour per customer: tell them the team will reply, and
- * push every admin to take over by hand. Messages in between stay unanswered
- * on purpose — the customer has already been told a person is coming.
+ * The agent couldn't answer. An AI error is often a one-off, so the customer
+ * is asked to send the message again every time it happens. With the AI
+ * switched off or the monthly budget used up, they are told once per hour that
+ * the team will reply, and messages in between stay unanswered on purpose.
+ * Admins get one push per hour per customer in every case.
  */
 async function handleAgentUnavailable(phone: string, customerName: string | null): Promise<void> {
-  if (!(await sessionService.claimAgentUnavailableNotice(phone))) return;
+  const { enabled } = await getAiSettings();
+  const aiAvailable = enabled && (await isAiBudgetAvailable());
+  const firstThisHour = await sessionService.claimAgentUnavailableNotice(phone);
 
   const messages = await customerService.resolveMessages(phone);
-  await sendReply(phone, messages.common.agentUnavailable());
+  if (aiAvailable) {
+    await sendReply(phone, messages.common.agentTryAgain());
+  } else if (firstThisHour) {
+    await sendReply(phone, messages.common.agentUnavailable());
+  }
+  if (!firstThisHour) return;
 
-  const { enabled } = await getAiSettings();
   const reason = !enabled
     ? 'AI is switched off in the admin panel'
-    : !(await isAiBudgetAvailable())
+    : !aiAvailable
       ? 'the monthly AI budget is used up'
       : 'an AI error';
   const name = customerName || 'Cliente';
