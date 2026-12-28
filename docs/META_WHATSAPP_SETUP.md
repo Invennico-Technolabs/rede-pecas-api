@@ -174,6 +174,7 @@ Rough volume: 2–3 alerts × admins per order → a few USD/day at most at mode
 | `admin_stock_confirmation` | Utility | None | Confirmed, Unavailable / Confirmado, Indisponível |
 | `admin_payment_proof_review` | Utility | Image | Approve, Reject / Aprovar, Rejeitar |
 | `admin_payment_proof_review_pdf` | Utility | Document | Approve, Reject / Aprovar, Rejeitar |
+| `admin_in_person_payment` | Utility | None | Approve, Reject / Aprovar, Rejeitar |
 | `admin_general_alert` | Utility | None | None |
 | `admin_password_reset_otp` | Authentication | None | Copy code (Meta's own text, 10 min expiry) |
 | `customer_restock_notice` | Utility | None | Order this part, Not now / Encomendar peça, Agora não |
@@ -214,6 +215,28 @@ Valor: {{3}}
 Cliente: {{4}}
 
 Por favor, analise o comprovativo em anexo e aprove ou rejeite o pagamento abaixo.
+```
+
+**`admin_in_person_payment`** (Mobile POS)
+```
+In-person payment was requested for order {{1}}.
+
+Method: {{2}}
+Amount: {{3}}
+Customer: {{4}}
+Address: {{5}}
+
+Please visit the customer with the payment terminal, then approve below once the payment is received.
+```
+```
+Foi solicitado um pagamento presencial para o pedido {{1}}.
+
+Método: {{2}}
+Valor: {{3}}
+Cliente: {{4}}
+Endereço: {{5}}
+
+Por favor, visite o cliente com o terminal de pagamento e aprove abaixo assim que o pagamento for recebido.
 ```
 
 **`admin_general_alert`**

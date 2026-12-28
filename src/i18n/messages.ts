@@ -83,6 +83,7 @@ export interface Messages {
   };
   order: {
     rejected: (orderNumber: string) => string;
+    rejectedInPerson: (orderNumber: string) => string;
     statusRequestAck: () => string;
     statusNotFound: () => string;
   };
@@ -239,7 +240,6 @@ export interface Messages {
     aiBudgetAlert: (threshold: number, spend: string, budget: string, month: string) => string;
     /** Titles and one-line details that fill the `admin_general_alert` template. */
     alertTitles: {
-      inPersonPayment: string;
       orderStatus: string;
       supplierInquiry: string;
       inactiveCustomer: string;
@@ -448,6 +448,9 @@ const pt: Messages = {
    * message sent when a submitted proof couldn't be confirmed.
    */
   order: {
+    rejectedInPerson: (orderNumber) =>
+      `Não conseguimos concluir o pagamento presencial do pedido ${orderNumber}. 😔\n\n` +
+      `Se ainda queres a encomenda ou achas que isto é um erro, responde aqui e a nossa equipa ajuda-te. 👇`,
     rejected: (orderNumber) =>
       `Infelizmente não conseguimos confirmar o teu pagamento para o pedido ${orderNumber}. 😔\n\n` +
       `Isto pode acontecer se o comprovativo estava pouco nítido ou a referência de pagamento estava em falta.\n\n` +
@@ -674,8 +677,7 @@ const pt: Messages = {
       `Valor: ${amount}\n` +
       `Cliente: ${customerName} · ${customerPhone}\n` +
       `Endereço: ${address}\n\n` +
-      `Leva o terminal até ao cliente,\n` +
-      `Confirma o pagamento na plataforma admin da Rede Peças assim que terminares.`,
+      `Leva o terminal até ao cliente e aprova o pagamento abaixo assim que for recebido.`,
     paymentProofReceived: (orderNumber, methodName, amount, customerName, customerPhone) =>
       `🧾 *COMPROVATIVO DE PAGAMENTO RECEBIDO*\n\n` +
       `Pedido: *${orderNumber}*\n` +
@@ -713,7 +715,6 @@ const pt: Messages = {
         ? `🚨 Limite do orçamento mensal da IA atingido (${spend} / ${budget} USD em ${month}). A IA fica em pausa até ao próximo mês ou até o orçamento ser aumentado.`
         : `⚠️ A utilização mensal da IA chegou a ${threshold}% (${spend} / ${budget} USD em ${month}).`,
     alertTitles: {
-      inPersonPayment: 'Pagamento presencial solicitado',
       orderStatus: 'Cliente pede o estado do pedido',
       supplierInquiry: 'Pedido a fornecedores',
       inactiveCustomer: 'Mensagem de cliente inactivo',
@@ -908,6 +909,9 @@ const en: Messages = {
    * message sent when a submitted proof couldn't be confirmed.
    */
   order: {
+    rejectedInPerson: (orderNumber) =>
+      `We weren't able to complete the in-person payment for order ${orderNumber}. 😔\n\n` +
+      `If you still want the order or think this is a mistake, just reply here and our team will help you. 👇`,
     rejected: (orderNumber) =>
       `Unfortunately we weren't able to confirm your payment for order ${orderNumber}. 😔\n\n` +
       `This can happen if the proof was unclear or the payment reference was missing.\n\n` +
@@ -1134,8 +1138,7 @@ const en: Messages = {
       `Amount: ${amount}\n` +
       `Customer: ${customerName} · ${customerPhone}\n` +
       `Address: ${address}\n\n` +
-      `Take the terminal to the customer,\n` +
-      `Confirm payment on the Rede Peças admin platform when done.`,
+      `Take the terminal to the customer, then approve below once the payment is received.`,
     paymentProofReceived: (orderNumber, methodName, amount, customerName, customerPhone) =>
       `🧾 *PAYMENT PROOF RECEIVED*\n\n` +
       `Order: *${orderNumber}*\n` +
@@ -1174,7 +1177,6 @@ const en: Messages = {
         ? `🚨 AI monthly budget limit reached (${spend} / ${budget} USD for ${month}). AI calls are paused until next month or a budget increase.`
         : `⚠️ AI monthly usage reached ${threshold}% (${spend} / ${budget} USD for ${month}).`,
     alertTitles: {
-      inPersonPayment: 'In-person payment requested',
       orderStatus: 'Customer asked for order status',
       supplierInquiry: 'Supplier inquiry',
       inactiveCustomer: 'Message from an inactive customer',

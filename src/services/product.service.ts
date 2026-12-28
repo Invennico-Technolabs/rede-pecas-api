@@ -22,6 +22,7 @@ import {
   getOrderRaw,
   getOrderAmount,
   setOrderItemAvailability,
+  setPendingItemsAvailability,
   replaceOrderItemWithAlternative,
   replaceOrderProductWithAlternative,
   declineOrderItem,
@@ -40,7 +41,7 @@ import { sendWhatsAppMessage, sendWhatsAppTemplate, notifyAdminsWithTemplate } f
 import { resolveAdminMessages } from './adminMessages.service.js';
 import { sendReply, sendReplyButtons, sendReplyList } from './reply.service.js';
 import { extractBoldTerms } from './humanize.service.js';
-import { generateProformaPDF, sendProformaWhatsApp } from './pdf.service.js';
+import { generateProformaPDF, uploadProformaPDF } from './pdf.service.js';
 import { askPaymentMethod } from './payment.service.js';
 import { startServiceOffers } from './serviceOffer.service.js';
 import {
@@ -530,8 +531,9 @@ export async function handleUseSavedProfileTap(phone: string): Promise<boolean> 
 /**
  * The last step before payment, once stock is confirmed and the customer's
  * address/NIF are in: sends a last-look order summary (items, total,
- * customer type/NIF, delivery address), then the proforma PDF for the order
- * (single-product or multi-item), then asks for the payment method.
+ * customer type/NIF, delivery address), then the payment question with the
+ * proforma PDF attached. One message on purpose: sent separately, WhatsApp
+ * delivered the buttons before the PDF.
  */
 export async function sendProformaAndAskPayment(phone: string, orderNumber: string): Promise<void> {
   const locale = await resolveLocale(phone);
@@ -558,8 +560,8 @@ export async function sendProformaAndAskPayment(phone: string, orderNumber: stri
   );
 
   const proformaPath = await generateProformaPDF(orderNumber, phone, lineItems, locale);
-  await sendProformaWhatsApp(phone, proformaPath, orderNumber, locale);
-  await askPaymentMethod(phone, orderNumber, total);
+  const proformaMediaId = await uploadProformaPDF(proformaPath, orderNumber);
+  await askPaymentMethod(phone, orderNumber, total, proformaMediaId);
 }
 
 /**
@@ -789,14 +791,22 @@ async function processSingleOrderAlternativeSelection(
 }
 
 /**
- * Handles staff confirming a single-product order's stock: reserves the
- * unit, tells the customer it's available, and moves on to collecting their
- * address/NIF — the proforma and payment follow once those are in
- * (sendProformaAndAskPayment).
+ * Handles staff confirming a whole order's stock: reserves the unit, tells
+ * the customer it's available, and moves on to collecting their address/NIF —
+ * the proforma and payment follow once those are in (sendProformaAndAskPayment).
+ * On a basket order it confirms every item still waiting for an answer: a
+ * basket has no product of its own, so the single-product path below would
+ * produce a "null" product and a total of 0.
  */
 export async function confirmStockAndFinalizeOrder(orderNumber: string): Promise<void> {
   const order = await getOrderByNumber(orderNumber);
   if (!order) throw new ApiError(404, `Order ${orderNumber} not found`);
+
+  if (order.items) {
+    await setPendingItemsAvailability(orderNumber, true);
+    await finalizeMultiItemOrderIfComplete(orderNumber);
+    return;
+  }
 
   // The moment admin confirms the unit is actually on the shelf is when it's
   // committed to this order — not at order creation (before anyone's
@@ -814,11 +824,18 @@ export async function confirmStockAndFinalizeOrder(orderNumber: string): Promise
 
 /**
  * Marks an order's stock as unavailable and offers the customer a choice
- * between an alternative product search or joining the waitlist.
+ * between an alternative product search or joining the waitlist. On a basket
+ * order it marks every item still waiting for an answer (see above).
  */
 export async function markStockUnavailableAndOfferAlternative(orderNumber: string): Promise<void> {
   const order = await getOrderByNumber(orderNumber);
   if (!order) throw new ApiError(404, `Order ${orderNumber} not found`);
+
+  if (order.items) {
+    await setPendingItemsAvailability(orderNumber, false);
+    await finalizeMultiItemOrderIfComplete(orderNumber);
+    return;
+  }
 
   await updateOrderStatus(orderNumber, 'stock_unavailable');
 
@@ -979,7 +996,8 @@ export async function sendStockConfirmationCourtesyMessages(): Promise<void> {
 
 /**
  * Sweeps orders overdue by 5+ minutes awaiting stock confirmation and
- * re-pushes the Confirm/Unavailable buttons to all admins as a reminder.
+ * re-pushes the Confirm/Unavailable buttons to all admins as a reminder — for
+ * a basket order, one message per item still waiting for an answer.
  */
 export async function sendStockConfirmationAdminReminders(): Promise<void> {
   const overdue = await getOrdersAwaitingAdminReminder(5);
@@ -988,19 +1006,25 @@ export async function sendStockConfirmationAdminReminders(): Promise<void> {
   }
   for (const order of overdue) {
     try {
-      await notifyAdminsWithTemplate(
-        ({ admin: m }) => ({
-          templateName: 'admin_stock_confirmation',
-          bodyParams: [order.number, order.product_name, m.reminderDetail(order.customer_first_name)],
-          buttonPayloads: [`admin_confirm_${order.number}`, `admin_unavailable_${order.number}`],
-          fallbackText: m.reminderBody(order.customer_first_name, order.product_name, order.number),
-          fallbackButtons: {
-            titles: [m.confirmButtonLabel(), m.unavailableButtonLabel()],
-            ids: [`admin_confirm_${order.number}`, `admin_unavailable_${order.number}`],
-          },
-        }),
-        `5-min reminder ${order.number}`
-      );
+      const targets = order.items
+        ? order.items
+            .filter((i) => i.availabilityStatus === 'pending')
+            .map((i) => ({ name: i.productName, reference: i.reference, prefix: 'admin_item', idSuffix: `${order.number}_${i.itemId}` }))
+        : [{ name: order.product_name, reference: null, prefix: 'admin', idSuffix: order.number }];
+
+      for (const { name, reference, prefix, idSuffix } of targets) {
+        const buttonIds = [`${prefix}_confirm_${idSuffix}`, `${prefix}_unavailable_${idSuffix}`];
+        await notifyAdminsWithTemplate(
+          ({ admin: m }) => ({
+            templateName: 'admin_stock_confirmation',
+            bodyParams: [order.number, reference ? `${name} (${reference})` : name, m.reminderDetail(order.customer_first_name)],
+            buttonPayloads: buttonIds,
+            fallbackText: m.reminderBody(order.customer_first_name, name, order.number),
+            fallbackButtons: { titles: [m.confirmButtonLabel(), m.unavailableButtonLabel()], ids: buttonIds },
+          }),
+          `5-min reminder ${idSuffix}`
+        );
+      }
       await markAdminReminderSent(order.number);
       logger.info(`[ADMIN STOCK] Sent 5-min reminder for order ${order.number}`);
     } catch (error: any) {

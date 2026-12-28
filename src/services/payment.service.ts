@@ -63,14 +63,25 @@ export function getPaymentMethods(locale: 'pt' | 'en') {
 }
 
 /**
- * Sends the customer the payment-method choice buttons for an order and
- * moves the order into the awaiting_payment_method state.
+ * Sends the customer the payment-method choice buttons for an order, with the
+ * proforma PDF attached, and moves the order into the awaiting_payment_method state.
  */
-export async function askPaymentMethod(phone: string, orderNumber: string, amount: number): Promise<void> {
+export async function askPaymentMethod(
+  phone: string,
+  orderNumber: string,
+  amount: number,
+  proformaMediaId: string
+): Promise<void> {
   const messages = await resolveMessages(phone);
-  const message = messages.payment.askMethodBody(orderNumber, formatPrice(amount));
+  const message =
+    `📄 ${messages.pdf.sendMessage.documentCaption(orderNumber)}\n\n` +
+    messages.payment.askMethodBody(orderNumber, formatPrice(amount));
 
-  await sendReplyButtons(phone, message, messages.payment.askMethodButtons, [...PAYMENT_METHOD_TAP_IDS]);
+  await sendReplyButtons(phone, message, messages.payment.askMethodButtons, [...PAYMENT_METHOD_TAP_IDS], {
+    type: 'document',
+    id: proformaMediaId,
+    filename: `Proforma_${orderNumber}.pdf`,
+  });
 
   await db.query(
     `UPDATE orders SET status = 'awaiting_payment_method' WHERE number = $1`,
@@ -324,7 +335,8 @@ export async function processAdminPaymentReply(adminPhone: string, buttonReplyId
   logger.info(`[ADMIN PAYMENT] Admin ${adminPhone} tapped "${action}" for order ${orderNumber}`);
 
   const order = await getOrderByNumber(orderNumber);
-  if (!order || order.status !== 'payment_proof_received') {
+  // 'awaiting_agent_confirmation' is Mobile POS: paid in person, no proof to wait for.
+  if (!order || !['payment_proof_received', 'awaiting_agent_confirmation'].includes(order.status)) {
     logger.debug(`[ADMIN PAYMENT] Order ${orderNumber} already handled (status=${order?.status ?? 'not found'}) — telling ${adminPhone}`);
     await sendWhatsAppMessage(adminPhone, adminMessages.alreadyHandled(orderNumber));
     return;
@@ -336,12 +348,23 @@ export async function processAdminPaymentReply(adminPhone: string, buttonReplyId
     await sendWhatsAppMessage(adminPhone, adminMessages.paymentApprovedAck(orderNumber));
     logger.info(`[ADMIN PAYMENT] Order ${orderNumber} approved by ${adminPhone} — invoice sent to customer`);
   } else {
-    await updateOrderStatus(orderNumber, 'rejected');
-    const customerMessages = await resolveMessages(order.customer_phone);
-    await sendReply(order.customer_phone, customerMessages.order.rejected(orderNumber));
+    await rejectOrder(orderNumber);
     await sendWhatsAppMessage(adminPhone, adminMessages.paymentRejectedAck(orderNumber));
     logger.info(`[ADMIN PAYMENT] Order ${orderNumber} rejected by ${adminPhone} — customer notified`);
   }
+}
+
+/**
+ * Marks an order rejected and tells the customer. An in-person payment gets
+ * its own text, since there was no payment proof to be unclear.
+ */
+export async function rejectOrder(orderNumber: string): Promise<void> {
+  await updateOrderStatus(orderNumber, 'rejected');
+  const order = await getOrderByNumber(orderNumber);
+  if (!order) return;
+  const messages = await resolveMessages(order.customer_phone);
+  const text = order.payment_method === 'mobile_pos' ? messages.order.rejectedInPerson : messages.order.rejected;
+  await sendReply(order.customer_phone, text(orderNumber));
 }
 
 /**
@@ -396,8 +419,8 @@ export async function approveOrder(orderNumber: string, employeeId: number): Pro
 }
 
 /**
- * Creates an in-panel alert and pushes a plain WhatsApp message to every
- * admin when a customer chooses an in-person payment method requiring staff confirmation.
+ * Creates an in-panel alert and pushes a WhatsApp message with Approve/Reject
+ * buttons to every admin when a customer chooses an in-person payment method.
  */
 async function notifyAgentInPersonPayment(
   orderNumber: string,
@@ -417,8 +440,9 @@ async function notifyAgentInPersonPayment(
 
   await notifyAdminsWithTemplate(
     ({ admin: m }, locale) => ({
-      templateName: 'admin_general_alert',
-      bodyParams: [m.alertTitles.inPersonPayment, orderNumber, `${paymentMethodName(method.id, locale)} · ${formatPrice(amount)} · ${customerName} (${customerPhone})`],
+      templateName: 'admin_in_person_payment',
+      bodyParams: [orderNumber, paymentMethodName(method.id, locale), formatPrice(amount), `${customerName} (${customerPhone})`, address],
+      buttonPayloads: [`admin_approve_payment_${orderNumber}`, `admin_reject_payment_${orderNumber}`],
       fallbackText: m.inPersonPaymentRequested(
         orderNumber,
         paymentMethodName(method.id, locale),
@@ -427,6 +451,10 @@ async function notifyAgentInPersonPayment(
         customerPhone,
         address
       ),
+      fallbackButtons: {
+        titles: [m.approvePaymentButtonLabel(), m.rejectPaymentButtonLabel()],
+        ids: [`admin_approve_payment_${orderNumber}`, `admin_reject_payment_${orderNumber}`],
+      },
     }),
     `in-person payment ${orderNumber}`
   );
