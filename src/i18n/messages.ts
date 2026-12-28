@@ -10,6 +10,8 @@ interface Messages {
     // Sent when the AI assistant can't answer (switched off, budget used up,
     // or an API error): the team takes over by hand.
     agentUnavailable: () => string;
+    // Sent when one AI call failed: the next message may well work.
+    agentTryAgain: () => string;
   };
   onboarding: {
     welcome: () => string;
@@ -247,6 +249,8 @@ const pt: Messages = {
       `⚠️ A sua conta está inactiva. A nossa equipa de suporte entrará em contacto consigo em breve.`,
     agentUnavailable: () =>
       `🙏 Obrigado pela tua mensagem! O nosso assistente automático não está disponível neste momento, mas a nossa equipa já foi avisada e vai responder-te aqui em breve.`,
+    agentTryAgain: () =>
+      `🙏 Desculpa, não consegui processar a tua mensagem. Podes enviá-la de novo daqui a um momento?`,
   },
   /**
    * Customer profile registration flow — welcome/greeting, name/NIF/address
@@ -682,6 +686,8 @@ const en: Messages = {
       `⚠️ Your account is currently inactive. Our support team will reach out to you shortly.`,
     agentUnavailable: () =>
       `🙏 Thanks for your message! Our automatic assistant isn't available right now, but our team has been notified and will reply to you here shortly.`,
+    agentTryAgain: () =>
+      `🙏 Sorry, I couldn't process your message. Could you send it again in a moment?`,
   },
   /**
    * Customer profile registration flow — welcome/greeting, name/NIF/address

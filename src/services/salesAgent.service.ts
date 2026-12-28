@@ -142,7 +142,7 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
    - Multi-product: keep track of the selected offer_id(s) as the customer picks one by one; once all requested products are resolved, call create_order ONCE with ALL selected offer_id(s) together.
    - NEVER ask for Individual/Company, NIF, Address, or Payment Method BEFORE create_order + admin stock confirmation! Those are collected automatically after the admin confirms stock.
    - When create_order returns messageAlreadySentToCustomer: true, do NOT send a duplicate "order created / checking stock" message.
-   - An older unpaid order does NOT block a new purchase: search, let them choose, and call create_order for the new items as usual (the old order stays open and can still be paid). Never say an order is created or being created unless create_order succeeded on this turn.
+   - An older order that is unpaid or still waiting for stock confirmation does NOT block a new purchase: search, let them choose, and call create_order for the new items as usual (the old order stays open and continues on its own). Never tell the customer you can't place an order because of an older one. Never say an order is created or being created unless create_order succeeded on this turn.
    - An order with status stock_unavailable is CLOSED. It never blocks a new order, even for the same part: if search_catalog now returns that part in stock, it IS available — offer it and call create_order when they pick it. Never tell the customer it is still unavailable because of that old order.
 6a. Installation Services: the SYSTEM offers them, one question per part, AFTER the supplier confirms stock (pending_choice service_pick). NEVER offer, list or ask about installation services before or during create_order, and never send add_service buttons yourself. If the customer asks about installation before ordering, say they will be asked for each part once the supplier confirms stock. A customer who wants ONLY a service (no part) can still be helped with search_services.
 7. Customer Details & Proforma: ONLY when LIVE_STATE_SNAPSHOT shows an order with status 'awaiting_customer_details' and pending_choice is not service_pick (the per-part service questions come first). The system sends the first details question itself; you own every step after it:
@@ -708,7 +708,22 @@ const STATE_ALLOWED_TOOLS: Record<ConversationState, Set<string>> = {
     'send_proforma_and_payment_options',
     'select_payment_method',
   ]),
-  AWAITING_STOCK: new Set([]),
+  // A new purchase may start while the supplier checks an order; after the
+  // search the state becomes SELECTING, where create_order is offered. The
+  // details/payment tools serve an older order (they check its status themselves).
+  AWAITING_STOCK: new Set([
+    'identify_vehicle_by_vin',
+    'save_vehicle_manual',
+    'edit_vehicle',
+    'search_catalog',
+    'search_services',
+    'start_basket',
+    'join_waitlist',
+    'submit_supplier_inquiry',
+    'save_customer_profile',
+    'send_proforma_and_payment_options',
+    'select_payment_method',
+  ]),
   UNAVAILABLE: new Set([
     'search_catalog',
     'join_waitlist',
@@ -763,14 +778,17 @@ const STATE_ALLOWED_TOOLS: Record<ConversationState, Set<string>> = {
 /**
  * `hasPendingChoice` adds answer_pending_choice in any state: a restock
  * offer can arrive long after the last order, not only in UNAVAILABLE.
+ * `offerTapped` adds create_order once onboarding is done: a product card from
+ * an earlier search can be tapped after its offers were cleared by an order.
  */
-function getToolsForState(state: ConversationState, hasPendingChoice: boolean): Anthropic.Tool[] {
+function getToolsForState(state: ConversationState, hasPendingChoice: boolean, offerTapped: boolean): Anthropic.Tool[] {
   const allowed = STATE_ALLOWED_TOOLS[state];
   const filtered = TOOLS.filter(
     (t) =>
       UNIVERSAL_TOOLS.has(t.name) ||
       allowed.has(t.name) ||
-      (hasPendingChoice && t.name === 'answer_pending_choice')
+      (hasPendingChoice && t.name === 'answer_pending_choice') ||
+      (offerTapped && state !== 'ONBOARDING' && t.name === 'create_order')
   );
   return filtered.map((tool, index) =>
     index === filtered.length - 1 ? { ...tool, cache_control: { type: 'ephemeral' } } : tool
@@ -818,6 +836,28 @@ function hasFreshOffers(
   return (offersSavedAt ?? 0) > new Date(latestOrderCreatedAt).getTime();
 }
 
+/**
+ * The number of this customer's order that is still waiting for stock
+ * confirmation with exactly these offers, or null. Stops a double tap on a
+ * product card from creating the same order twice.
+ */
+async function findPendingStockDuplicate(phone: string, offerIds: number[]): Promise<string | null> {
+  const { rows } = await db.query<{
+    number: string;
+    product_id: number | null;
+    items: Array<{ productId: number }> | null;
+  }>(
+    `SELECT number, product_id, items
+       FROM orders
+      WHERE customer_phone = $1 AND status = 'awaiting_stock_confirmation'`,
+    [phone]
+  );
+  const key = (ids: number[]) => [...new Set(ids)].sort((a, b) => a - b).join(',');
+  const wanted = key(offerIds);
+  const match = rows.find((o) => key(o.items?.length ? o.items.map((i) => Number(i.productId)) : [Number(o.product_id)]) === wanted);
+  return match?.number ?? null;
+}
+
 function hasActiveBasket(basket: PendingBasket | null): boolean {
   return !!basket && (basket.remaining_parts.length > 0 || basket.selected_items.length > 0);
 }
@@ -842,6 +882,9 @@ function deriveConversationState(params: {
   if (latestActiveOrder) {
     switch (latestActiveOrder.status) {
       case 'awaiting_stock_confirmation':
+        // Waiting on the supplier never blocks a new purchase either: if the
+        // admin is slow to answer, the customer can still order other parts.
+        if (params.hasRecentOffers || hasActiveBasket(params.pendingBasket)) return 'SELECTING';
         return 'AWAITING_STOCK';
       case 'stock_unavailable':
         // Terminal: once the customer has searched again or started a basket,
@@ -1957,6 +2000,14 @@ async function executeTool(
         }
       }
 
+      const duplicateOf = await findPendingStockDuplicate(phone, rawIds);
+      if (duplicateOf) {
+        return {
+          ok: false,
+          error: `Order ${duplicateOf} for exactly this selection is already waiting for stock confirmation. Do not create it again: tell the customer we are still confirming it with the supplier.`,
+        };
+      }
+
       const products: Product[] = [];
       for (const id of rawIds) {
         const p = await getProductById(id);
@@ -2201,6 +2252,8 @@ export async function handleInboundWithSalesAgent(
     return false;
   }
 
+  // Read by the catch below: an error after a reply was sent is not "unanswered".
+  let turnState: { replySent: boolean } | null = null;
   try {
     // A tapped product inside a basket is unambiguous, so code records it
     // before Claude runs (Claude kept filing picks under the wrong part or
@@ -2291,6 +2344,8 @@ export async function handleInboundWithSalesAgent(
       }>,
     };
 
+    turnState = state;
+
     for (let round = 0; round < MAX_ROUNDS; round++) {
       if (!(await isAiBudgetAvailable())) {
         logger.warn(`[SALES AGENT] Monthly AI budget reached mid-turn for ${phone}`);
@@ -2312,7 +2367,7 @@ export async function handleInboundWithSalesAgent(
             text: `LIVE_STATE_SNAPSHOT:\n${stateSnapshot}`,
           },
         ],
-        tools: getToolsForState(activeState, hasPendingChoice),
+        tools: getToolsForState(activeState, hasPendingChoice, pickedOffer !== null),
         messages,
       });
 
@@ -2481,6 +2536,6 @@ export async function handleInboundWithSalesAgent(
     return state.replySent;
   } catch (err) {
     logger.error(`[SALES AGENT] Error handling message for ${phone}`, err);
-    return false;
+    return turnState?.replySent ?? false;
   }
 }
