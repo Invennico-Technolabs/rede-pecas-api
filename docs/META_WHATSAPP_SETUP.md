@@ -142,16 +142,16 @@ Override URLs must be public HTTPS and pass the same verify-token handshake; sig
 
 - A business may send **free-form** messages (text, buttons, images) to someone only **within 24h of that person's last message to the business**. Outside it, only **pre-approved templates** — anything else fails with error **`131047`** (re-engagement message).
 - **Customers:** unaffected — they always write first, the bot always replies inside the window.
-- **Admins:** affected. All admin WhatsApp pushes are free-form today (the code has **no** template sends):
+- **Admins:** affected. Every admin push is sent as a template (§10). When Meta rejects the template (missing, not approved, wrong language), the code falls back to a free-form message:
   - stock confirmation needed (`t.admin.stockConfirmationNeeded`)
   - in-person payment requested (`t.admin.inPersonPaymentRequested`)
   - payment proof received — interactive with proof header + Approve/Reject buttons (`admin_approve_payment_<order>` / `admin_reject_payment_<order>`)
-  These only arrive if that admin phone messaged +244 923 363 400 in the last 24h; otherwise they fail (error in server logs only). **Nothing is lost** — the admin panel feed (`admin_alerts`, `GET /v1/admin/alerts`) still records every event.
+  Fallback messages only arrive if that admin phone messaged +244 923 363 400 in the last 24h; otherwise they fail (error in server logs only). **Nothing is lost** — the admin panel feed (`admin_alerts`, `GET /v1/admin/alerts`) still records every event.
 - **Workaround until templates exist:** each admin sends any message ("hi") to +244 923 363 400 once a day. The bot ignores it but the window opens.
 
 ---
 
-## 10. Utility templates — the proper fix (planned, NOT implemented)
+## 10. Utility templates — the proper fix (code done, Meta templates to create)
 
 **Pricing** (per-message since July 2025; check Meta's current rate card for exact figures — they change):
 
@@ -165,21 +165,103 @@ Override URLs must be public HTTPS and pass the same verify-token handshake; sig
 Rough volume: 2–3 alerts × admins per order → a few USD/day at most at moderate volume.
 **A payment method is required** on the production WABA (WhatsApp Manager → Payment settings) or every chargeable template is rejected.
 
-**Meta side:** WhatsApp Manager → Message templates → Create
-- Category **Utility**, language **English** (admin messages are English in our code).
-- Body with variables, e.g. *"Payment proof received for order {{1}} from {{2}}, total {{3}} Kz. Review it below."*
-- Optional header: image/document (payment proof). Up to 3 **Quick reply** buttons (Approve / Reject).
-- Approval is usually minutes–hours. **Promotional wording gets recategorized as Marketing** (always paid) — keep it transactional.
-- Three templates needed: stock confirmation needed, in-person payment requested, payment proof received (with buttons).
+**Status:** the code sends these templates (branch `feat/admin-alert-templates`, 2026-12-28). They still have to be created and approved in Meta.
 
-**Our side (decided approach):** always send admin alerts as templates — same cost as switching between free-form and templates (utility inside the window is free), and no 24h window state to track.
-1. New `sendWhatsAppTemplate(phone, name, lang, params, buttonPayloads)` in `src/services/whatsapp.service.ts` (same `/messages` endpoint, `type: "template"`).
-2. Switch the three admin pushes in `payment.service.ts` / `product.service.ts`; keep the existing button payload ids.
-3. **Gotcha:** template quick-reply taps arrive as `message.type === "button"` with the id in **`message.button.payload`** — not `interactive.button_reply.id`. The admin short-circuit in `whatsapp.controller.ts` must read both or Approve/Reject taps are silently ignored.
-4. Proof media in the template header: reuse the inbound media id — **needs testing** that Meta accepts it.
-5. On template failure: log it; the `admin_alerts` feed still has the event.
+**Meta side:** WhatsApp Manager → Message templates → Create template, in the WABA of the number that sends (production: *Rede Pecas - Xico Pecas*; the test WABA too if staging sends from the test number). WhatsApp Manager offers no "add language" option, so create each template twice: the name below in **English** (`en`), and the same name plus `_pt` (e.g. `admin_stock_confirmation_pt`) in **Portuguese (POR)** (`pt_PT`). Set a long validity period on the Utility ones; the 10-minute default drops alerts to a phone that is offline. Each admin gets the language saved on their panel profile (`admin_users.locale`, Portuguese by default). Names, variable order and button order must match the code.
 
-**Order of work:** add payment method → submit 3 templates → code on a branch once approved → test on staging with the admin window **open and closed**.
+| Template | Category | Header | Buttons EN / PT (this order) |
+|---|---|---|---|
+| `admin_stock_confirmation` | Utility | None | Confirmed, Unavailable / Confirmado, Indisponível |
+| `admin_payment_proof_review` | Utility | Image | Approve, Reject / Aprovar, Rejeitar |
+| `admin_payment_proof_review_pdf` | Utility | Document | Approve, Reject / Aprovar, Rejeitar |
+| `admin_general_alert` | Utility | None | None |
+| `admin_password_reset_otp` | Authentication | None | Copy code (Meta's own text, 10 min expiry) |
+| `customer_restock_notice` | Utility | None | Order this part, Not now / Encomendar peça, Agora não |
+
+**`admin_stock_confirmation`**
+```
+Stock confirmation is needed for order {{1}}.
+
+Part: {{2}}
+Details: {{3}}
+
+Please check with the supplier that this item is available, then choose an option below.
+```
+```
+É necessária a confirmação de stock para o pedido {{1}}.
+
+Peça: {{2}}
+Detalhes: {{3}}
+
+Por favor, confirme com o fornecedor se este artigo está disponível e escolha uma opção abaixo.
+```
+
+**`admin_payment_proof_review` and `admin_payment_proof_review_pdf`** (same body)
+```
+Payment proof was received for order {{1}}.
+
+Method: {{2}}
+Amount: {{3}}
+Customer: {{4}}
+
+Please review the attached proof, then approve or reject the payment below.
+```
+```
+Foi recebido o comprovativo de pagamento do pedido {{1}}.
+
+Método: {{2}}
+Valor: {{3}}
+Cliente: {{4}}
+
+Por favor, analise o comprovativo em anexo e aprove ou rejeite o pagamento abaixo.
+```
+
+**`admin_general_alert`**
+```
+Rede Peças account alert: {{1}}.
+
+Reference: {{2}}
+Details: {{3}}
+
+Please open the Rede Peças admin panel to review this alert and take any action needed.
+```
+```
+Alerta da conta Rede Peças: {{1}}.
+
+Referência: {{2}}
+Detalhes: {{3}}
+
+Por favor, abra o painel de administração da Rede Peças para analisar este alerta e tomar as medidas necessárias.
+```
+
+**`customer_restock_notice`** (waitlisted customers, in the customer's own language)
+```
+Hello {{1}}, this is an update on your stock request.
+
+The part you asked us to notify you about is now available.
+
+Part: {{2}}
+Price: {{3}}
+
+Please choose an option below to tell us if you still need it.
+```
+```
+Olá {{1}}, temos uma actualização sobre o seu pedido de stock.
+
+A peça sobre a qual pediu para ser avisado já está disponível.
+
+Peça: {{2}}
+Preço: {{3}}
+
+Por favor, escolha uma opção abaixo para nos dizer se ainda precisa dela.
+```
+Meta may recategorize this one as Marketing, which makes every send chargeable.
+
+- The body can't start or end with a variable. Promotional wording gets recategorized as Marketing.
+- Template button taps arrive as `message.type === "button"` with the id in `message.button.payload`; the webhook reads both shapes.
+- **Needs testing:** reusing the customer's inbound media id in the proof header.
+
+**Order of work:** add payment method → create the templates → deploy → test on staging with the admin window **open and closed**.
 
 ---
 

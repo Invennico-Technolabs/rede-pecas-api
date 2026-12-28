@@ -2065,20 +2065,15 @@ async function executeTool(
         ? [vehicles[0].make, vehicles[0].model, vehicles[0].year].filter(Boolean).join(' ')
         : 'N/A';
 
-      const msg =
-        `🔍 *Supplier Inquiry*\n` +
-        `Customer: ${customer?.name || 'Cliente'} (${phone})\n` +
-        `Vehicle: ${vehicleStr}\n` +
-        `Requested: ${query}\n` +
-        `Details: ${details}`;
+      const customerName = customer?.name || 'Cliente';
 
       await createAlert('supplier_inquiry', null, `Supplier inquiry from ${phone}: ${query}`);
       await notifyAdminsWithTemplate(
-        {
+        ({ admin: m }) => ({
           templateName: 'admin_general_alert',
-          bodyParams: ['Supplier Inquiry', `${customer?.name || 'Cliente'} (${phone})`, `${vehicleStr} · ${query} — ${details}`],
-          fallbackText: msg,
-        },
+          bodyParams: [m.alertTitles.supplierInquiry, `${customerName} (${phone})`, `${vehicleStr} · ${query} — ${details}`],
+          fallbackText: m.supplierInquiry(customerName, phone, vehicleStr, query, details),
+        }),
         `supplier inquiry from ${phone}`
       );
       const basket = await skipBasketPartFor(phone, query);

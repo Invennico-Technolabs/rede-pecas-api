@@ -15,7 +15,7 @@ import {
 } from '../models/adminUser.model.js';
 import { sendWhatsAppTemplate } from './whatsapp.service.js';
 import { revokeToken, isTokenRevoked } from './session.service.js';
-import { t } from '../i18n/messages.js';
+import { getMessages } from '../i18n/messages.js';
 
 const RESET_CODE_TTL_MINUTES = 10;
 
@@ -24,14 +24,15 @@ export interface AdminProfile {
   name: string;
   email: string;
   phone: string;
+  locale: 'pt' | 'en';
 }
 
 /**
  * Maps a raw admin_users DB row down to the public profile shape
- * (id, name, email, phone) returned to API callers.
+ * (id, name, email, phone, locale) returned to API callers.
  */
 function toProfile(admin: AdminUser): AdminProfile {
-  return { id: admin.id, name: admin.name, email: admin.email, phone: admin.phone };
+  return { id: admin.id, name: admin.name, email: admin.email, phone: admin.phone, locale: admin.locale };
 }
 
 /**
@@ -135,17 +136,18 @@ export async function getProfile(adminId: number): Promise<AdminProfile> {
 }
 
 /**
- * Updates an admin's editable profile fields (name and/or email), rejecting
+ * Updates an admin's editable profile fields (name, email, alert language), rejecting
  * an email change if it's already taken by a different admin account.
  */
 export async function changeProfile(
   adminId: number,
-  fields: { name?: string; email?: string }
+  fields: { name?: string; email?: string; locale?: 'pt' | 'en' }
 ): Promise<AdminProfile> {
   const admin = await getAdminById(adminId);
   if (!admin) throw new ApiError(404, 'Admin account not found.');
 
-  const updates: { name?: string; email?: string } = {};
+  const updates: { name?: string; email?: string; locale?: 'pt' | 'en' } = {};
+  if (fields.locale) updates.locale = fields.locale;
   if (fields.name) {
     const cleanName = fields.name.trim();
     if (/\d/.test(cleanName)) {
@@ -210,9 +212,9 @@ export async function forgotPassword(phone: string): Promise<void> {
     await sendWhatsAppTemplate(sendTo, {
       templateName: 'admin_password_reset_otp',
       bodyParams: [code],
-      buttonPayloads: [code],
-      fallbackText: t.adminAuth.resetCode(code),
-    });
+      copyCode: code,
+      fallbackText: getMessages(admin.locale).adminAuth.resetCode(code),
+    }, admin.locale);
   } catch (error: any) {
     logger.error(`Failed to send admin password-reset code to ${sendTo}`, error);
   }

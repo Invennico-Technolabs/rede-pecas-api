@@ -36,7 +36,8 @@ import { getCustomerVehicles } from '../models/vehicle.model.js';
 import { addToWaitlist, claimWaitingForRestock, setWaitlistResponse } from '../models/waitlist.model.js';
 import { getCustomerByPhone } from '../models/customer.model.js';
 import { resolveMessages, resolveLocale } from './customer.service.js';
-import { sendWhatsAppMessage, notifyAdminsWithTemplate } from './whatsapp.service.js';
+import { sendWhatsAppMessage, sendWhatsAppTemplate, notifyAdminsWithTemplate } from './whatsapp.service.js';
+import { resolveAdminMessages } from './adminMessages.service.js';
 import { sendReply, sendReplyButtons, sendReplyList } from './reply.service.js';
 import { extractBoldTerms } from './humanize.service.js';
 import { generateProformaPDF, sendProformaWhatsApp } from './pdf.service.js';
@@ -65,7 +66,7 @@ import {
   PendingAlternativeOffer
 } from './session.service.js';
 import { formatPrice } from '../utils/helpers.js';
-import { t, getMessages } from '../i18n/messages.js';
+import { getMessages } from '../i18n/messages.js';
 
 /**
  * Determines which of a customer's vehicles a product search should be
@@ -193,18 +194,8 @@ async function notifyAdminsStockConfirmationNeeded(orderNumber: string): Promise
   const customerName = customer?.name?.split(' ')[0] || 'Cliente';
   const total = Number(order.unit_price) + Number(order.service_price || 0);
 
-  const body = t.admin.stockConfirmationNeeded(
-    orderNumber,
-    order.product_name,
-    order.reference,
-    order.supplier_name,
-    formatPrice(total),
-    customerName,
-    order.customer_phone
-  );
-
   await notifyAdminsWithTemplate(
-    {
+    ({ admin: m }) => ({
       templateName: 'admin_stock_confirmation',
       bodyParams: [
         orderNumber,
@@ -212,12 +203,20 @@ async function notifyAdminsStockConfirmationNeeded(orderNumber: string): Promise
         `${order.supplier_name} · ${formatPrice(total)} · ${customerName} (${order.customer_phone})`,
       ],
       buttonPayloads: [`admin_confirm_${orderNumber}`, `admin_unavailable_${orderNumber}`],
-      fallbackText: body,
+      fallbackText: m.stockConfirmationNeeded(
+        orderNumber,
+        order.product_name,
+        order.reference,
+        order.supplier_name,
+        formatPrice(total),
+        customerName,
+        order.customer_phone
+      ),
       fallbackButtons: {
-        titles: [t.admin.confirmButtonLabel(), t.admin.unavailableButtonLabel()],
+        titles: [m.confirmButtonLabel(), m.unavailableButtonLabel()],
         ids: [`admin_confirm_${orderNumber}`, `admin_unavailable_${orderNumber}`],
       },
-    },
+    }),
     `stock confirmation ${orderNumber}`
   );
 }
@@ -232,18 +231,8 @@ async function notifyAdminsStockConfirmationNeeded(orderNumber: string): Promise
  */
 async function notifyAdminsForItem(orderNumber: string, customerPhone: string, customerName: string, item: OrderItemEntry): Promise<void> {
   const totalStr = formatPrice(item.unitPrice + (item.servicePrice || 0));
-  const body = t.admin.stockConfirmationNeeded(
-    orderNumber,
-    item.productName,
-    item.reference,
-    item.supplierName,
-    totalStr,
-    customerName,
-    customerPhone
-  );
-
   await notifyAdminsWithTemplate(
-    {
+    ({ admin: m }) => ({
       templateName: 'admin_stock_confirmation',
       bodyParams: [
         orderNumber,
@@ -251,12 +240,20 @@ async function notifyAdminsForItem(orderNumber: string, customerPhone: string, c
         `${item.supplierName} · ${totalStr} · ${customerName} (${customerPhone})`,
       ],
       buttonPayloads: [`admin_item_confirm_${orderNumber}_${item.itemId}`, `admin_item_unavailable_${orderNumber}_${item.itemId}`],
-      fallbackText: body,
+      fallbackText: m.stockConfirmationNeeded(
+        orderNumber,
+        item.productName,
+        item.reference,
+        item.supplierName,
+        totalStr,
+        customerName,
+        customerPhone
+      ),
       fallbackButtons: {
-        titles: [t.admin.confirmButtonLabel(), t.admin.unavailableButtonLabel()],
+        titles: [m.confirmButtonLabel(), m.unavailableButtonLabel()],
         ids: [`admin_item_confirm_${orderNumber}_${item.itemId}`, `admin_item_unavailable_${orderNumber}_${item.itemId}`],
       },
-    },
+    }),
     `basket item ${item.itemId} on ${orderNumber}`
   );
 }
@@ -297,6 +294,7 @@ export async function processAdminItemStockReply(adminPhone: string, buttonReply
   const match = buttonReplyId?.match(/^admin_item_(confirm|unavailable)_(.+)_(\d+)$/);
   if (!match) return false;
 
+  const { admin: adminMessages } = await resolveAdminMessages(adminPhone);
   const [, action, orderNumber, itemIdStr] = match;
   const itemId = parseInt(itemIdStr, 10);
   logger.info(`[ADMIN STOCK][BASKET] Admin ${adminPhone} tapped "${action}" for item ${itemId} on order ${orderNumber}`);
@@ -304,7 +302,7 @@ export async function processAdminItemStockReply(adminPhone: string, buttonReply
   const order = await getOrderRaw(orderNumber);
   if (!order?.items || order.status !== 'awaiting_stock_confirmation') {
     logger.debug(`[ADMIN STOCK][BASKET] Order ${orderNumber} already handled or not found (status=${order?.status ?? 'not found'}) — telling ${adminPhone}`);
-    await sendWhatsAppMessage(adminPhone, t.admin.alreadyHandled(orderNumber));
+    await sendWhatsAppMessage(adminPhone, adminMessages.alreadyHandled(orderNumber));
     return true;
   }
 
@@ -329,16 +327,16 @@ export async function processAdminItemStockReply(adminPhone: string, buttonReply
 
   let ack: string;
   if (stillPending) {
-    ack = t.admin.itemRecordedWaitingOnOthers(orderNumber);
+    ack = adminMessages.itemRecordedWaitingOnOthers(orderNumber);
   } else if (updated?.status === 'stock_unavailable') {
-    ack = t.admin.itemRecordedAllUnavailable(orderNumber);
+    ack = adminMessages.itemRecordedAllUnavailable(orderNumber);
   } else if (updated?.status === 'awaiting_customer_details') {
-    ack = action === 'confirm' ? t.admin.confirmedAck(orderNumber) : t.admin.unavailableAck(orderNumber);
+    ack = action === 'confirm' ? adminMessages.confirmedAck(orderNumber) : adminMessages.unavailableAck(orderNumber);
   } else {
     // Not pending, not stock_unavailable, not sent to payment — every item
     // has a decision but at least one was unavailable, so finalization
     // started the alternative-resolution sub-flow instead of a proforma.
-    ack = t.admin.itemRecordedAlternativeSearch(orderNumber);
+    ack = adminMessages.itemRecordedAlternativeSearch(orderNumber);
   }
   await sendWhatsAppMessage(adminPhone, ack);
   return true;
@@ -932,11 +930,12 @@ export async function processStockUnavailableChoice(
  */
 export async function processAdminStockReply(adminPhone: string, buttonReplyId: string | null): Promise<void> {
   logger.debug(`[ADMIN STOCK] Reply from admin ${adminPhone}: buttonReplyId=${buttonReplyId}`);
+  const { admin: adminMessages } = await resolveAdminMessages(adminPhone);
 
   const match = buttonReplyId?.match(/^admin_(confirm|unavailable)_(.+)$/);
   if (!match) {
     logger.debug(`[ADMIN STOCK] Reply from ${adminPhone} did not match a stock-confirmation button (buttonReplyId=${buttonReplyId}) — sending nudge`);
-    await sendWhatsAppMessage(adminPhone, t.admin.useButtonsPrompt());
+    await sendWhatsAppMessage(adminPhone, adminMessages.useButtonsPrompt());
     return;
   }
 
@@ -946,17 +945,17 @@ export async function processAdminStockReply(adminPhone: string, buttonReplyId: 
   const order = await getOrderByNumber(orderNumber);
   if (!order || order.status !== 'awaiting_stock_confirmation') {
     logger.debug(`[ADMIN STOCK] Order ${orderNumber} already handled (status=${order?.status ?? 'not found'}) — telling ${adminPhone}`);
-    await sendWhatsAppMessage(adminPhone, t.admin.alreadyHandled(orderNumber));
+    await sendWhatsAppMessage(adminPhone, adminMessages.alreadyHandled(orderNumber));
     return;
   }
 
   if (action === 'confirm') {
     await confirmStockAndFinalizeOrder(orderNumber);
-    await sendWhatsAppMessage(adminPhone, t.admin.confirmedAck(orderNumber));
+    await sendWhatsAppMessage(adminPhone, adminMessages.confirmedAck(orderNumber));
     logger.info(`[ADMIN STOCK] Order ${orderNumber} confirmed by ${adminPhone} — proforma sent to customer`);
   } else {
     await markStockUnavailableAndOfferAlternative(orderNumber);
-    await sendWhatsAppMessage(adminPhone, t.admin.unavailableAck(orderNumber));
+    await sendWhatsAppMessage(adminPhone, adminMessages.unavailableAck(orderNumber));
     logger.info(`[ADMIN STOCK] Order ${orderNumber} marked unavailable by ${adminPhone} — customer notified`);
   }
 }
@@ -989,18 +988,17 @@ export async function sendStockConfirmationAdminReminders(): Promise<void> {
   }
   for (const order of overdue) {
     try {
-      const body = t.admin.reminderBody(order.customer_first_name, order.product_name, order.number);
       await notifyAdminsWithTemplate(
-        {
+        ({ admin: m }) => ({
           templateName: 'admin_stock_confirmation',
-          bodyParams: [order.number, order.product_name, `Reminder · ${order.customer_first_name}`],
+          bodyParams: [order.number, order.product_name, m.reminderDetail(order.customer_first_name)],
           buttonPayloads: [`admin_confirm_${order.number}`, `admin_unavailable_${order.number}`],
-          fallbackText: body,
+          fallbackText: m.reminderBody(order.customer_first_name, order.product_name, order.number),
           fallbackButtons: {
-            titles: [t.admin.confirmButtonLabel(), t.admin.unavailableButtonLabel()],
+            titles: [m.confirmButtonLabel(), m.unavailableButtonLabel()],
             ids: [`admin_confirm_${order.number}`, `admin_unavailable_${order.number}`],
           },
-        },
+        }),
         `5-min reminder ${order.number}`
       );
       await markAdminReminderSent(order.number);
@@ -1138,18 +1136,27 @@ export async function notifyWaitlistedCustomers(restockNotifications: RestockNot
       try {
         const customer = await getCustomerByPhone(phone);
         const firstName = customer?.name?.split(' ')[0] || 'Cliente';
-        const messages = getMessages(await resolveLocale(phone));
+        const locale = await resolveLocale(phone);
+        const messages = getMessages(locale);
 
         const vehicles = await getCustomerVehicles(phone);
         const vehicleSummary = vehicles.length ? `${vehicles[0].make} ${vehicles[0].model} ${vehicles[0].year}` : null;
 
         // Explicit ids so the tap is handled in code (handleRestockButton),
         // never left to the agent to interpret.
-        await sendReplyButtons(
+        // Sent as a template: the customer usually joined the waitlist days ago,
+        // outside the 24-hour window where normal messages are delivered.
+        const buttonIds = [`${RESTOCK_ORDER_PREFIX}${productId}`, `${RESTOCK_DECLINE_PREFIX}${productId}`];
+        await sendWhatsAppTemplate(
           phone,
-          messages.agent.restockNotification(firstName, productName, vehicleSummary, formatPrice(product.price), product.supplier || ''),
-          messages.agent.restockNotificationButtons,
-          [`${RESTOCK_ORDER_PREFIX}${productId}`, `${RESTOCK_DECLINE_PREFIX}${productId}`]
+          {
+            templateName: 'customer_restock_notice',
+            bodyParams: [firstName, productName, formatPrice(product.price)],
+            buttonPayloads: buttonIds,
+            fallbackText: messages.agent.restockNotification(firstName, productName, vehicleSummary, formatPrice(product.price), product.supplier || ''),
+            fallbackButtons: { titles: messages.agent.restockNotificationButtons, ids: buttonIds },
+          },
+          locale
         );
         await savePendingRestockOrderOffer(phone, { productId, productName });
       } catch (error: any) {

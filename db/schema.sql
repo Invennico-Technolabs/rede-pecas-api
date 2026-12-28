@@ -793,6 +793,9 @@ CREATE TABLE IF NOT EXISTS admin_users (
 );
 
 CREATE INDEX IF NOT EXISTS idx_admin_users_email ON admin_users (email);
+-- Added 2026-12-28 — language of the WhatsApp alerts sent to this admin,
+-- chosen on the admin panel's profile page.
+ALTER TABLE admin_users ADD COLUMN IF NOT EXISTS locale TEXT NOT NULL DEFAULT 'pt' CHECK (locale IN ('pt', 'en'));
 
 -- ============================================================
 -- CRM

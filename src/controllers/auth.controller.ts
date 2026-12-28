@@ -74,12 +74,12 @@ export const getProfile = catchAsync(async (req: AuthenticatedRequest, res: Resp
 });
 
 /**
- * Backs `PATCH /v1/admin/profile` — updates the authenticated admin's name and/or
- * email in `admin_users` and returns the updated profile.
+ * Backs `PATCH /v1/admin/profile` — updates the authenticated admin's name,
+ * email and/or WhatsApp alert language in `admin_users` and returns the updated profile.
  */
 export const changeProfile = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
-  const { name, email } = req.body;
-  const admin = await adminAuthService.changeProfile(req.user.id, { name, email });
+  const { name, email, locale } = req.body;
+  const admin = await adminAuthService.changeProfile(req.user.id, { name, email, locale });
 
   res.status(200).json({
     success: true,

@@ -17,7 +17,7 @@ import { runSerialized } from '../utils/keyedQueue.js';
 import { handleInboundWithSalesAgent } from '../services/salesAgent.service.js';
 import { getAiSettings } from '../services/aiSettings.service.js';
 import { isAiBudgetAvailable } from '../services/aiUsage.service.js';
-import { t } from '../i18n/messages.js';
+import type { AgentUnavailableReason } from '../i18n/messages.js';
 import { getProductById } from '../models/product.model.js';
 
 /**
@@ -158,13 +158,12 @@ async function processMessageFlow(
     await sendReply(phone, messages.common.accountInactive());
     if (await sessionService.claimInactiveCustomerAlert(phone)) {
       const custName = customer.name || 'Cliente';
-      const alertText = messages.admin.inactiveCustomerAttempt(custName, phone);
       await notifyAdminsWithTemplate(
-        {
+        ({ admin: m }) => ({
           templateName: 'admin_general_alert',
-          bodyParams: ['Inactive Customer Attempt', `${custName} (${phone})`, alertText],
-          fallbackText: alertText,
-        },
+          bodyParams: [m.alertTitles.inactiveCustomer, `${custName} (${phone})`, m.inactiveCustomerDetail()],
+          fallbackText: m.inactiveCustomerAttempt(custName, phone),
+        }),
         `inactive customer ${phone}`
       );
     }
@@ -278,20 +277,14 @@ async function handleAgentUnavailable(phone: string, customerName: string | null
   }
   if (!firstThisHour) return;
 
-  const reason = !enabled
-    ? 'AI is switched off in the admin panel'
-    : !aiAvailable
-      ? 'the monthly AI budget is used up'
-      : 'an AI error';
+  const reason: AgentUnavailableReason = !enabled ? 'switched_off' : !aiAvailable ? 'budget_used' : 'ai_error';
   const name = customerName || 'Cliente';
-  // Admin pushes are English, like every other t.admin.* message.
-  const alertText = t.admin.agentUnavailable(name, phone, reason);
   await notifyAdminsWithTemplate(
-    {
+    ({ admin: m }) => ({
       templateName: 'admin_general_alert',
-      bodyParams: ['AI Assistant Unavailable', `${name} (${phone})`, alertText],
-      fallbackText: alertText,
-    },
+      bodyParams: [m.alertTitles.agentUnavailable, `${name} (${phone})`, m.agentUnavailableDetail(reason)],
+      fallbackText: m.agentUnavailable(name, phone, reason),
+    }),
     `agent unavailable for ${phone}`
   );
   logger.warn(`[AGENT UNAVAILABLE] ${phone}: ${reason} — customer notified, admins alerted`);
