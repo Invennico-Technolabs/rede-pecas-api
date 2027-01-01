@@ -155,7 +155,7 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
    - Company: NIF is required, then the delivery address. Individual: the delivery address, then ask whether they want a NIF on the invoice (optional — "no" is fine).
    - Ask for the address with reply_location_request. A "[Shared location: lat, lng (name) - address]" message is their address: if it has a place name or address, save that text as the address; if it is only coordinates, ask for a nearby landmark (ponto de referência) and save "Ref. <landmark>". Never save raw coordinates as the address — the system stores them automatically.
    - Save each answer with save_customer_profile; once type, address and (company) NIF are saved, call send_proforma_and_payment_options with that exact order number.
-8. Payment: ONLY when LIVE_STATE_SNAPSHOT shows an order with status 'awaiting_payment_method', present payment methods via reply_buttons (Bank, Multicaixa Express, Mobile POS / TPA). On choice, call select_payment_method.
+8. Payment: send_proforma_and_payment_options ALREADY sends the payment-method buttons with the proforma, so never send your own after it. When the customer names a method in words, call select_payment_method, which sends the payment instructions. Only if they ask to see the methods again while an order is 'awaiting_payment_method', send reply_buttons with ids pay_bank_transfer, pay_multicaixa and pay_mobile_pos.
 9. Order Statuses & Approved Orders:
    - IMPORTANT: Order status 'approved' means PAYMENT IS ALREADY CONFIRMED and the invoice is issued — NEVER ask for payment or say the team will arrange payment collection for an 'approved' order. Only mention delivery/pickup if applicable.
 10. Off-Script Questions Mid-Flow: Answer delivery, pricing, OEM vs. Aftermarket, compatibility, or order-status questions truthfully using tools, then smoothly return to the active step's buttons/list.
@@ -446,7 +446,8 @@ const TOOLS: Anthropic.Tool[] = [
   },
   {
     name: 'send_proforma_and_payment_options',
-    description: 'Generates and sends the Proforma PDF via WhatsApp for an order whose stock is confirmed.',
+    description:
+      'Sends the order summary and the Proforma PDF with the payment-method buttons attached, for an order whose stock is confirmed.',
     input_schema: {
       type: 'object',
       properties: {
@@ -1378,6 +1379,10 @@ const OUT_OF_STOCK_BUTTON_IDS = new Set(['switch_part_type', 'check_suppliers', 
 const NO_SEARCH_ERROR =
   'You have not called search_catalog in this turn. Search this part with the chosen part type first; only say it is unavailable if that search returns nothing.';
 
+const PAYMENT_STEP_BLOCKED_TOOLS = new Set(['reply_buttons', 'reply_list', 'reply_carousel', 'send_proforma_and_payment_options']);
+const PAYMENT_STEP_SENT_NOTE =
+  'The customer already received the payment message from the system. Do not send it again or repeat it; end the turn, or use reply_text only to answer another question they asked.';
+
 async function executeTool(
   phone: string,
   name: string,
@@ -1389,6 +1394,8 @@ async function executeTool(
     searchedThisTurn: boolean;
     /** The saved vehicle the customer tapped in this message, if any. */
     tappedVehicleId?: number | null;
+    /** The payment buttons or instructions went out this turn (no second set from the model). */
+    paymentStepSent?: boolean;
     /** send_product_photos ran this turn (no second "Mais fotos" on the follow-up). */
     photosSent?: boolean;
     turnOffers: Array<{
@@ -1407,6 +1414,11 @@ async function executeTool(
     }>;
   }
 ): Promise<unknown> {
+  // The system's payment message is the last prompt of the turn; reply_text stays
+  // open for a question the customer asked in the same message.
+  if (state.paymentStepSent && PAYMENT_STEP_BLOCKED_TOOLS.has(name)) {
+    return { ok: false, error: PAYMENT_STEP_SENT_NOTE };
+  }
   switch (name) {
     // --- WhatsApp UI Reply Tools ---
     case 'reply_text': {
@@ -2201,7 +2213,8 @@ async function executeTool(
       }
       await productService.sendProformaAndAskPayment(phone, orderNumber);
       state.replySent = true;
-      return { ok: true, orderNumber };
+      state.paymentStepSent = true;
+      return { ok: true, orderNumber, messageAlreadySentToCustomer: true, next: PAYMENT_STEP_SENT_NOTE };
     }
 
     case 'select_payment_method': {
@@ -2225,7 +2238,8 @@ async function executeTool(
       const amount = await getOrderAmount(orderNumber);
       await paymentService.confirmMethodAndSendInstructions(phone, orderNumber, amount, paymentMethod);
       state.replySent = true;
-      return { ok: true, orderNumber, method };
+      state.paymentStepSent = true;
+      return { ok: true, orderNumber, method, messageAlreadySentToCustomer: true, next: PAYMENT_STEP_SENT_NOTE };
     }
 
     case 'get_order_status': {
