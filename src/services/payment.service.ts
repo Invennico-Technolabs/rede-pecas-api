@@ -5,7 +5,14 @@ import { saveDocument } from './storage.service.js';
 import { sendReply, sendReplyButtons } from './reply.service.js';
 import { generateInvoicePDF, sendFinalInvoiceWhatsApp } from './pdf.service.js';
 import { extractPaymentProofData } from './ai.service.js';
-import { getOrderByNumber, getLatestOrderByStatus, updateOrderStatus, getOrderAmount } from '../models/order.model.js';
+import {
+  getOrderByNumber,
+  getLatestOrderByStatus,
+  getLatestOrderForExtraProof,
+  savePaymentProof,
+  updateOrderStatus,
+  getOrderAmount,
+} from '../models/order.model.js';
 import { getSupplierPhoneById } from '../models/supplier.model.js';
 import { getCustomerByPhone } from '../models/customer.model.js';
 import { getAdminByPhone } from '../models/adminUser.model.js';
@@ -14,7 +21,7 @@ import { formatPrice, formatAddressWithMap } from '../utils/helpers.js';
 import { t, getMessages } from '../i18n/messages.js';
 import { resolveMessages, resolveLocale } from './customer.service.js';
 import { resolveAdminMessages } from './adminMessages.service.js';
-import { resetSearchSession } from './session.service.js';
+import { resetSearchSession, clearVehiclePhotoExpected } from './session.service.js';
 
 /**
  * Builds the locale-aware catalog of available payment methods (bank
@@ -115,18 +122,6 @@ export async function handlePaymentMethodTap(phone: string, replyId: string): Pr
   return true;
 }
 
-/**
- * Fetches the customer's most recent order whose payment method is chosen
- * but not yet approved — waiting on the proof upload or on staff verification.
- */
-export async function getPostPaymentOrder(phone: string) {
-  return getLatestOrderByStatus(phone, [
-    'awaiting_payment_proof',
-    'payment_proof_received',
-    'awaiting_agent_confirmation',
-  ]);
-}
-
 /** One entry of getPaymentMethods: id, name, instructions and requiresProof. */
 export type PaymentMethod = ReturnType<typeof getPaymentMethods>[keyof ReturnType<typeof getPaymentMethods>];
 
@@ -169,6 +164,9 @@ export async function confirmMethodAndSendInstructions(
     ]
   );
 
+  // The next file will be the payment proof, not a vehicle photo.
+  await clearVehiclePhotoExpected(phone);
+
   await sendWhatsAppMessage(phone, method.instructions(orderNumber, amount));
 
   if (!method.requiresProof) {
@@ -176,57 +174,85 @@ export async function confirmMethodAndSendInstructions(
   }
 }
 
+type ProofMediaType = 'image' | 'document';
+
 /**
- * Downloads a customer's uploaded payment-proof media, validates it via
- * Claude Vision, and either bounces it back for a retry or marks the order
- * payment_proof_received, alerts the admin panel, and pushes it to admins for approval.
+ * Entry point for a photo/PDF the customer sent. While a payment is in
+ * progress the file is always handled here, valid proof or not, and the
+ * customer is told the result. Returns false only when there is no such order.
  */
-export async function processPaymentProof(
+export async function handlePaymentProofMedia(
   phone: string,
   mediaId: string,
-  mediaType: string | null,
+  mediaType: ProofMediaType,
   customerName: string
 ): Promise<boolean> {
-  const locale = await resolveLocale(phone);
-  const messages = getMessages(locale);
-  const { rows } = await db.query(
-    `SELECT number, payment_method FROM orders
-     WHERE customer_phone = $1
-       AND status = 'awaiting_payment_proof'
-     ORDER BY created_at DESC LIMIT 1`,
-    [phone]
-  );
-  if (!rows.length) return false;
-  if (mediaType !== 'image' && mediaType !== 'document') return false;
-
-  const { number, payment_method } = rows[0];
-  const amount = await getOrderAmount(number);
-
-  await updateOrderStatus(number, 'awaiting_proof_verification');
-
-  const fileBase64 = await downloadWhatsAppMedia(mediaId);
-  if (fileBase64) {
-    // Persist the proof locally regardless of whether it validates below —
-    // never kept before this — so it's still reachable after Meta's ~30-day
-    // media id/URL expiry, without a second Graph API round trip.
-    await saveDocument(
-      phone,
-      'payment_proof',
-      Buffer.from(fileBase64, 'base64'),
-      mediaType === 'document' ? 'application/pdf' : 'image/jpeg',
-      number,
-      mediaId
-    );
+  const waiting = await getLatestOrderByStatus(phone, ['awaiting_payment_proof']);
+  if (waiting) {
+    await processPaymentProof(phone, waiting, mediaId, mediaType, customerName);
+    return true;
   }
 
+  const order = await getLatestOrderForExtraProof(phone);
+  if (!order) return false;
+  await processExtraPaymentProof(phone, order, mediaId, mediaType, customerName);
+  return true;
+}
+
+/**
+ * Downloads a possible payment proof and checks it with Claude Vision.
+ * `extracted` is null when the AI couldn't check it (budget reached, API down).
+ */
+async function downloadAndCheckProof(phone: string, orderNumber: string, mediaId: string, mediaType: ProofMediaType) {
+  const fileBase64 = await downloadWhatsAppMedia(mediaId);
   let extracted: Awaited<ReturnType<typeof extractPaymentProofData>> = null;
   if (fileBase64) {
     try {
       extracted = await extractPaymentProofData(fileBase64, mediaType);
     } catch (error: any) {
-      logger.error(`[PAYMENT] Vision error validating proof for order ${number} from ${phone}: ${error.message}`);
+      logger.error(`[PAYMENT] Vision error validating proof for order ${orderNumber} from ${phone}: ${error.message}`);
     }
   }
+  return { fileBase64, extracted };
+}
+
+/** Keeps our own copy of a proof: Meta's media ids expire after ~30 days. */
+async function storeProofFile(
+  phone: string,
+  orderNumber: string,
+  mediaId: string,
+  mediaType: ProofMediaType,
+  fileBase64: string
+): Promise<void> {
+  await saveDocument(
+    phone,
+    'payment_proof',
+    Buffer.from(fileBase64, 'base64'),
+    mediaType === 'document' ? 'application/pdf' : 'image/jpeg',
+    orderNumber,
+    mediaId
+  );
+}
+
+/**
+ * Handles the proof an order is waiting for: validates it, then either asks
+ * the customer to resend it or submits it to the admins for approval.
+ */
+async function processPaymentProof(
+  phone: string,
+  order: { number: string; payment_method: string },
+  mediaId: string,
+  mediaType: ProofMediaType,
+  customerName: string
+): Promise<void> {
+  const messages = await resolveMessages(phone);
+  const { number } = order;
+
+  await updateOrderStatus(number, 'awaiting_proof_verification');
+
+  const { fileBase64, extracted } = await downloadAndCheckProof(phone, number, mediaId, mediaType);
+  // Stored whether or not it validates below.
+  if (fileBase64) await storeProofFile(phone, number, mediaId, mediaType, fileBase64);
 
   // Reject only what the customer can actually fix: a file we couldn't
   // download, or one Claude looked at and judged not a valid proof. When the
@@ -240,7 +266,7 @@ export async function processPaymentProof(
     );
     await updateOrderStatus(number, 'awaiting_payment_proof');
     await sendReply(phone, messages.payment.proofInvalid());
-    return true;
+    return;
   }
 
   if (extracted) {
@@ -251,21 +277,82 @@ export async function processPaymentProof(
     logger.warn(`[PAYMENT] Proof for order ${number} not AI-checked (AI unavailable) — forwarding to admins for manual review`);
   }
 
-  await db.query(
-    `UPDATE orders
-     SET payment_proof_media_id = $2,
-         payment_proof_media_type = $3,
-         status = 'payment_proof_received',
-         updated_at = NOW()
-     WHERE number = $1`,
-    [number, mediaId, mediaType]
+  await submitProofForReview(phone, order, mediaId, mediaType, customerName, messages.payment.proofReceivedCustomer(customerName));
+}
+
+/**
+ * Handles a file sent while no order is waiting for a proof: a second proof
+ * for a payment being verified, a new one after a rejection, or one sent
+ * before choosing the payment method. When it isn't a valid proof the order is
+ * left as it is and the customer is told so, and how to add a vehicle instead.
+ */
+async function processExtraPaymentProof(
+  phone: string,
+  order: { number: string; status: string; payment_method: string | null },
+  mediaId: string,
+  mediaType: ProofMediaType,
+  customerName: string
+): Promise<void> {
+  const { number, status, payment_method } = order;
+  const methodChosen = !['awaiting_payment_method', 'awaiting_bank_subtype'].includes(status);
+
+  const { fileBase64, extracted } = await downloadAndCheckProof(phone, number, mediaId, mediaType);
+  const messages = await resolveMessages(phone);
+  // Not checked by the AI: only assume a proof where one was already part of
+  // the payment, so it isn't lost.
+  const isProof = extracted ? extracted.valid : methodChosen && payment_method !== 'mobile_pos';
+  if (!fileBase64 || !isProof) {
+    logger.info(
+      `[PAYMENT] File from ${phone} not accepted as a proof for order ${number} (status ${status}): ` +
+        (!fileBase64 ? 'could not download file' : extracted?.reason || 'not checked by the AI')
+    );
+    await sendReply(phone, messages.payment.extraFileNotProof(number));
+    return;
+  }
+
+  await storeProofFile(phone, number, mediaId, mediaType, fileBase64);
+
+  if (!methodChosen || !payment_method) {
+    logger.info(`[PAYMENT] Proof from ${phone} before a payment method was chosen for order ${number}`);
+    await sendReplyButtons(phone, messages.payment.chooseMethodBeforeProof(number), messages.payment.askMethodButtons, [
+      ...PAYMENT_METHOD_TAP_IDS,
+    ]);
+    return;
+  }
+
+  logger.info(`[PAYMENT] Extra proof for order ${number} from ${phone} (status was ${status}, aiChecked=${!!extracted})`);
+  await submitProofForReview(
+    phone,
+    { number, payment_method },
+    mediaId,
+    mediaType,
+    customerName,
+    messages.payment.extraProofReceived(number)
   );
+}
 
-  const methodName = Object.values(getPaymentMethods(locale))
-    .find(m => m.id === payment_method)?.name || payment_method;
+/**
+ * Puts an accepted proof on the order (replacing an earlier one), confirms it
+ * to the customer, and sends it to the admins for approval.
+ */
+async function submitProofForReview(
+  phone: string,
+  order: { number: string; payment_method: string },
+  mediaId: string,
+  mediaType: ProofMediaType,
+  customerName: string,
+  customerReply: string
+): Promise<void> {
+  const { number, payment_method } = order;
+  if (!(await savePaymentProof(number, mediaId, mediaType))) {
+    logger.info(`[PAYMENT] Order ${number} was approved while a proof from ${phone} was being checked — proof not attached`);
+    return;
+  }
 
-  await sendReply(phone, messages.payment.proofReceivedCustomer(customerName));
+  await sendReply(phone, customerReply);
 
+  const amount = await getOrderAmount(number);
+  const methodName = paymentMethodName(payment_method, await resolveLocale(phone));
   await createAlert(
     'payment_proof',
     number,
@@ -273,8 +360,6 @@ export async function processPaymentProof(
   );
 
   await notifyAdminsPaymentProofReceived(number, phone, mediaId, mediaType, amount, payment_method, customerName);
-
-  return true;
 }
 
 /** Display name of a stored payment method id, in the given language. */

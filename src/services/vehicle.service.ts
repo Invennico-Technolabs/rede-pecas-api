@@ -12,7 +12,7 @@ import { saveDocument } from './storage.service.js';
 import { sendReply, sendReplyButtons } from './reply.service.js';
 import { extractDataWithClaudeVision, VisionData } from './ai.service.js';
 import { resolveMessages } from './customer.service.js';
-import { savePendingVehicleConfirm } from './session.service.js';
+import { savePendingVehicleConfirm, expectVehiclePhoto, clearVehiclePhotoExpected } from './session.service.js';
 import {
   isPlausibleYear,
   isPlausibleEngineNumber,
@@ -134,13 +134,28 @@ function translateFuelType(fuelType: string | null): string | null {
   return map[fuelType] || fuelType;
 }
 
+/** Button ids of the three ways to add a vehicle (also used in the agent's prompt). */
+export const VEHICLE_PHOTO_ID = 'vid_doc';
+export const VEHICLE_VIN_ID = 'vid_vin';
+export const VEHICLE_MANUAL_ID = 'vid_manual';
+
+/**
+ * The customer chose to add a vehicle by photo: asks for it, and from now on
+ * their next photo is read as a vehicle document.
+ */
+export async function askForVehiclePhoto(phone: string): Promise<void> {
+  await expectVehiclePhoto(phone);
+  const messages = await resolveMessages(phone);
+  await sendReply(phone, messages.document.askPhotoPrompt());
+}
+
 /**
  * Sends a document-processing failure message along with retry/manual
- * buttons and marks that choice as shown.
+ * buttons. "Try again" is the photo option again, so it re-arms the wait.
  */
 async function sendRetryOrManualPrompt(phone: string, body: string): Promise<void> {
   const messages = await resolveMessages(phone);
-  await sendReplyButtons(phone, body, messages.document.retryButtons);
+  await sendReplyButtons(phone, body, messages.document.retryButtons, [VEHICLE_PHOTO_ID, VEHICLE_MANUAL_ID]);
 }
 
 /**
@@ -173,6 +188,9 @@ export async function processVehicleDocument(phone: string, mediaId: string): Pr
   }
 
   if (!extracted) {
+    // Not a vehicle document (maybe a payment proof): stop waiting for one, so
+    // their next file isn't read as a vehicle unless they tap "Try again".
+    await clearVehiclePhotoExpected(phone);
     await sendRetryOrManualPrompt(phone, messages.document.notRecognized());
     return;
   }
@@ -248,6 +266,7 @@ export async function processVehicleDocument(phone: string, mediaId: string): Pr
     engine_number: engineNumber,
     license_plate: licensePlate,
   });
+  await clearVehiclePhotoExpected(phone);
 
   if (nhtsaConfirmed && chassisChecksumValid === false) {
     // Same non-blocking treatment as the VIN-entry path — NHTSA already

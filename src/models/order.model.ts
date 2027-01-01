@@ -364,6 +364,50 @@ export async function getLatestOrderByStatus(phone: string, statuses: string[]):
 }
 
 /**
+ * The customer's newest order that a payment proof could belong to although
+ * it isn't waiting for one: payment being verified, method not chosen yet, or
+ * a proof payment rejected in the last 7 days (older ones stay closed).
+ */
+export async function getLatestOrderForExtraProof(phone: string): Promise<any | null> {
+  const { rows } = await db.query(
+    `SELECT * FROM orders
+     WHERE customer_phone = $1
+       AND (
+         status IN (
+           'awaiting_proof_verification', 'payment_proof_received', 'awaiting_agent_confirmation',
+           'awaiting_payment_method', 'awaiting_bank_subtype'
+         )
+         OR (
+           status = 'rejected'
+           AND payment_method IS DISTINCT FROM 'mobile_pos'
+           AND updated_at > NOW() - INTERVAL '7 days'
+         )
+       )
+     ORDER BY created_at DESC LIMIT 1`,
+    [phone]
+  );
+  return rows.length ? rows[0] : null;
+}
+
+/**
+ * Stores a payment proof on an order and moves it to payment_proof_received.
+ * Returns false when the order was approved in the meantime (the AI check
+ * takes seconds), so a late proof never reopens a paid order.
+ */
+export async function savePaymentProof(orderNumber: string, mediaId: string, mediaType: string): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `UPDATE orders
+     SET payment_proof_media_id = $2,
+         payment_proof_media_type = $3,
+         status = 'payment_proof_received',
+         updated_at = NOW()
+     WHERE number = $1 AND status <> 'approved'`,
+    [orderNumber, mediaId, mediaType]
+  );
+  return !!rowCount;
+}
+
+/**
  * Updates an `orders` row's status, optionally also setting `approved_by`/
  * `approved_at` and/or `payment_method` when those are passed in `additionalFields`.
  */

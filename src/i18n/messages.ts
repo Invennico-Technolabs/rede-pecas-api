@@ -12,6 +12,8 @@ export interface Messages {
     agentUnavailable: () => string;
     // Sent when one AI call failed: the next message may well work.
     agentTryAgain: () => string;
+    unexpectedFile: () => string;
+    unexpectedFileButtons: [string];
   };
   onboarding: {
     welcome: () => string;
@@ -118,6 +120,9 @@ export interface Messages {
     askMethodBody: (orderNumber: string, amount: string) => string;
     askMethodButtons: [string, string, string];
     proofReceivedCustomer: (customerName: string) => string;
+    extraProofReceived: (orderNumber: string) => string;
+    extraFileNotProof: (orderNumber: string) => string;
+    chooseMethodBeforeProof: (orderNumber: string) => string;
     proofInvalid: () => string;
     supplierDeliveryNotice: (productName: string, reference: string, quantity: number, orderNumber: string) => string;
   };
@@ -281,6 +286,10 @@ const pt: Messages = {
       `🙏 Obrigado pela tua mensagem! O nosso assistente automático não está disponível neste momento, mas a nossa equipa já foi avisada e vai responder-te aqui em breve.`,
     agentTryAgain: () =>
       `🙏 Desculpa, não consegui processar a tua mensagem. Podes enviá-la de novo daqui a um momento?`,
+    unexpectedFile: () =>
+      `📎 Recebemos o teu ficheiro, mas não estávamos à espera de nenhum.\n\n` +
+      `Diz-nos por mensagem em que podemos ajudar. Se queres adicionar um veículo, toca no botão abaixo 👇`,
+    unexpectedFileButtons: ['Adicionar veículo'],
   },
   /**
    * Customer profile registration flow — welcome/greeting, name/NIF/address
@@ -540,6 +549,16 @@ const pt: Messages = {
       `Vamos verificar o teu pagamento e emitir a factura oficial em breve.\n\n` +
       `Isto costuma demorar menos de 30 minutos em horário de expediente (Seg–Sáb, 8h–18h).\n` +
       `Avisamos assim que estiver pronto! ⏳`,
+    extraProofReceived: (orderNumber) =>
+      `✅ Recebemos este comprovativo para o pedido *${orderNumber}*.\n\n` +
+      `A nossa equipa vai verificá-lo e avisamos-te assim que o pagamento estiver confirmado. ⏳`,
+    extraFileNotProof: (orderNumber) =>
+      `⚠️ Não conseguimos confirmar este ficheiro como comprovativo de pagamento do pedido *${orderNumber}*.\n\n` +
+      `Se é um comprovativo, envia-o novamente — foto ou PDF, com o valor, a data e a referência bem visíveis. 📸\n\n` +
+      `Se querias adicionar um veículo, escreve *"adicionar veículo"* e escolhe a opção da foto.`,
+    chooseMethodBeforeProof: (orderNumber) =>
+      `Recebemos o teu comprovativo, mas ainda falta escolheres o método de pagamento do pedido *${orderNumber}*.\n\n` +
+      `Escolhe como pagaste 👇 e depois envia o comprovativo novamente.`,
     proofInvalid: () =>
       `⚠️ Não conseguimos confirmar este comprovativo de pagamento.\n\n` +
       `Por favor faz upload de um comprovativo de pagamento válido novamente — foto ou PDF, ` +
@@ -741,6 +760,10 @@ const en: Messages = {
       `🙏 Thanks for your message! Our automatic assistant isn't available right now, but our team has been notified and will reply to you here shortly.`,
     agentTryAgain: () =>
       `🙏 Sorry, I couldn't process your message. Could you send it again in a moment?`,
+    unexpectedFile: () =>
+      `📎 We received your file, but we weren't expecting one.\n\n` +
+      `Tell us in a message how we can help. If you want to add a vehicle, tap the button below 👇`,
+    unexpectedFileButtons: ['Add vehicle'],
   },
   /**
    * Customer profile registration flow — welcome/greeting, name/NIF/address
@@ -1001,6 +1024,16 @@ const en: Messages = {
       `We'll verify your payment and issue the official invoice shortly.\n\n` +
       `This usually takes under 30 minutes during business hours (Mon–Sat, 8h–18h).\n` +
       `We'll message you as soon as it's done! ⏳`,
+    extraProofReceived: (orderNumber) =>
+      `✅ We received this payment proof for order *${orderNumber}*.\n\n` +
+      `Our team will check it and we'll message you as soon as the payment is confirmed. ⏳`,
+    extraFileNotProof: (orderNumber) =>
+      `⚠️ We couldn't confirm this file as a payment proof for order *${orderNumber}*.\n\n` +
+      `If it is a payment proof, please send it again — photo or PDF, with the amount, date and reference clearly visible. 📸\n\n` +
+      `If you wanted to add a vehicle, type *"add vehicle"* and choose the photo option.`,
+    chooseMethodBeforeProof: (orderNumber) =>
+      `We received your payment proof, but you still need to choose the payment method for order *${orderNumber}*.\n\n` +
+      `Choose how you paid 👇 and then send the proof again.`,
     proofInvalid: () =>
       `⚠️ We weren't able to confirm this payment proof.\n\n` +
       `Please upload a valid payment proof again — photo or PDF, making sure it clearly shows ` +

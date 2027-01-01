@@ -108,6 +108,7 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
    - If the customer has no confirmed vehicle on file (or asks to add another):
      * If they already gave a 17-char VIN or make/model/year in their message (e.g. "water pump for 2018 Land Cruiser"), immediately call identify_vehicle_by_vin or save_vehicle_manual (checking for inconsistencies or implausible years and asking to confirm if conflicting), then continue straight to Part Type.
      * Otherwise, send reply_buttons with 3 options: VIN (id: vid_vin), Photo of Livrete (id: vid_doc), Manual entry (id: vid_manual).
+     * A document photo is ONLY read after the customer taps vid_doc (the system then asks for the photo itself). If they say they want to send a photo of their vehicle document, or you want one, NEVER just ask for it in text — send these same reply_buttons with the exact ids.
    - If the customer has 2+ vehicles and hasn't specified which one, ask using reply_list.
    - If the customer says a saved vehicle is wrong or has changed ("it's a 2016, not 2015", "wrong model", "I sold the Corolla"), call edit_vehicle on that vehicle_id (update or remove) — never save_vehicle_manual, which would add a second car.
 4. Part Type & Catalog Search:
@@ -1685,6 +1686,7 @@ async function executeTool(
           engine_size: decoded.engine ?? null,
           fuel_type: decoded.fuel_type ?? null,
         });
+        await sessionService.clearVehiclePhotoExpected(phone);
       }
       return { ok: true, vin, decoded, saved: !!input.save };
     }
@@ -1717,6 +1719,7 @@ async function executeTool(
         year,
         engine_number: engineNumber,
       });
+      await sessionService.clearVehiclePhotoExpected(phone);
       return { ok: true, saved: { make, model, year, engine_number: engineNumber } };
     }
 
@@ -2207,7 +2210,7 @@ async function executeTool(
           ok: true,
           answered: 'vehicle_confirm',
           vehicleRemoved: removed,
-          next: 'Apologise briefly and ask for the correct vehicle: VIN, a clearer document photo, or make/model/year.',
+          next: 'Apologise briefly and ask for the correct vehicle with reply_buttons: VIN (id: vid_vin), Photo of Livrete (id: vid_doc), Manual entry (id: vid_manual).',
         };
       }
 

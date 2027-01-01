@@ -6,6 +6,7 @@ import {
   setJSON,
   getJSON,
   setFlag,
+  setPersistentFlag,
   hasKey,
   claimKey,
   getTTL,
@@ -95,6 +96,25 @@ export const getPendingVehicleConfirm = (phone: string): Promise<PendingVehicleC
  * Removes the pending vehicle confirmation once answered.
  */
 export const clearPendingVehicleConfirm = (phone: string): Promise<void> => deleteKey(`vehicleConfirm:${phone}`);
+
+// --- Vehicle document photo the customer chose to send ----------------------
+
+/**
+ * Remembers that the customer chose to add a vehicle by photo. Only then is a
+ * photo read as a vehicle document. No time limit: it ends when a vehicle is
+ * saved, or the customer picks VIN, manual entry or a payment method.
+ */
+export const expectVehiclePhoto = (phone: string): Promise<void> => setPersistentFlag(`vehiclePhoto:${phone}`);
+
+/**
+ * True while the vehicle document photo the customer chose to send is awaited.
+ */
+export const isVehiclePhotoExpected = (phone: string): Promise<boolean> => hasKey(`vehiclePhoto:${phone}`);
+
+/**
+ * Stops waiting for the vehicle photo: it was read, or the customer moved on.
+ */
+export const clearVehiclePhotoExpected = (phone: string): Promise<void> => deleteKey(`vehiclePhoto:${phone}`);
 
 // --- Shared delivery location -----------------------------------------------
 
