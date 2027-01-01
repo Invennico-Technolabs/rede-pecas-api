@@ -3,6 +3,7 @@ import { logger } from '../config/logger.js';
 import { ApiError } from '../utils/ApiError.js';
 import {
   searchProductsInInventory,
+  alternativeSearchNames,
   getProductById,
   getProductByIdAnyStatus,
   decrementOfferStock,
@@ -33,7 +34,7 @@ import {
   markAdminReminderSent,
   getLatestOrderByStatus
 } from '../models/order.model.js';
-import { getCustomerVehicles } from '../models/vehicle.model.js';
+import { resolveOrderedVehicle } from './vehicle.service.js';
 import { addToWaitlist, claimWaitingForRestock, setWaitlistResponse } from '../models/waitlist.model.js';
 import { getCustomerByPhone } from '../models/customer.model.js';
 import { resolveMessages, resolveLocale } from './customer.service.js';
@@ -64,24 +65,11 @@ import {
   getPendingAlternativeResolution,
   clearPendingAlternativeResolution,
   PendingStockUnavailableOffer,
-  PendingAlternativeOffer
+  PendingAlternativeOffer,
+  PendingWaitlistOffer
 } from './session.service.js';
 import { formatPrice } from '../utils/helpers.js';
 import { getMessages } from '../i18n/messages.js';
-
-/**
- * Determines which of a customer's vehicles a product search should be
- * scoped to — the customer's only vehicle, or their previously chosen one
- * when they have several, falling back to the first if none was chosen.
- */
-async function resolveSearchVehicle(phone: string) {
-  const vehicles = await getCustomerVehicles(phone);
-  if (vehicles.length === 0) return null;
-  if (vehicles.length === 1) return vehicles[0];
-
-  // No "which vehicle?" step any more: search for the first vehicle on file.
-  return vehicles[0];
-}
 
 /**
  * Truncates a string to a maximum length, appending an ellipsis when it
@@ -577,48 +565,48 @@ function buildAlternativeListRows(options: Product[], skipLabel: string): { id: 
 }
 
 /**
- * Finds in-stock alternatives for a product admin marked unavailable. With
- * the customer's own search phrase, only products that name that same part
- * (minus every excluded product) — an empty result means no alternative.
- * Without a saved phrase (orders placed before it was stored, restock
- * re-orders), an any-word match on the rejected product's name within its
- * own subcategory, so one common word can't surface an unrelated part.
+ * Finds in-stock alternatives for a product admin marked unavailable: other
+ * offers that name the same part, fit the same vehicle and go on the same end
+ * and side of it. Searches the customer's own phrase first, then the product's
+ * plain catalog name. `part` is the name that was searched, for the list text.
+ * No options means no alternative: the caller offers the waitlist or skips the item.
  */
 async function searchAlternativeProducts(
   phone: string,
-  opts: { searchQuery: string | null; rejectedProductId: number; rejectedProductName: string; excludeProductIds: number[]; partType: string | null }
-): Promise<Product[]> {
-  const vehicle = await resolveSearchVehicle(phone);
+  opts: { searchQuery: string | null; rejectedProductId: number; rejectedProductName: string; excludeProductIds: number[]; partType: string | null; vehicleId: number | null }
+): Promise<{ part: string; options: Product[] }> {
+  const rejected = await getProductByIdAnyStatus(opts.rejectedProductId);
+  const product = rejected ?? { name: opts.rejectedProductName };
+  const vehicle = await resolveOrderedVehicle(phone, rejected, opts.vehicleId);
+  // The saved part type is the model's word for the whole order; when the
+  // product it picked has another type, filtering on it would hide everything.
+  const partType = rejected?.product_type && rejected.product_type !== opts.partType ? null : opts.partType;
 
-  // With the customer's own phrase, alternatives must name that same part
-  // (an "air filter" never gets a cabin or oil filter). Nothing found means
-  // no alternative: the caller offers the waitlist or skips the item.
-  if (opts.searchQuery) {
-    return searchProductsInInventory({
-      part: opts.searchQuery,
+  for (const part of alternativeSearchNames(product, opts.searchQuery)) {
+    const options = await searchProductsInInventory({
+      part,
       vehicle,
       excludeProductIds: opts.excludeProductIds,
-      productType: opts.partType,
-      exactOnly: true,
+      productType: partType,
+      alternativeTo: {
+        name: product.name,
+        synonyms: rejected?.synonyms,
+        subcategory: rejected?.subcategory,
+        customerPhrase: opts.searchQuery,
+      },
     });
+    if (options.length) return { part, options };
   }
-
-  const rejectedProduct = await getProductByIdAnyStatus(opts.rejectedProductId);
-  return searchProductsInInventory({
-    part: opts.rejectedProductName,
-    vehicle,
-    excludeProductIds: opts.excludeProductIds,
-    subcategory: rejectedProduct?.subcategory,
-    matchMode: 'any',
-  });
+  logger.info(`[ALTERNATIVES] None for "${product.name}" (customer phrase: ${opts.searchQuery ?? 'none'})`);
+  return { part: product.name, options: [] };
 }
 
 /**
  * Pops the next rejected item off a multi-item order's alternative-
  * resolution queue and searches for in-stock alternatives (excluding every
  * product already tried for that slot), sending the results as a
- * selectable list with a skip option — or, if nothing matches at all,
- * automatically declines the item and moves straight to the next one.
+ * selectable list with a skip option — or, if nothing matches at all, asks
+ * whether to join the waitlist. Either answer moves on to the next item.
  */
 async function searchAlternativesForNextItem(orderNumber: string, phone: string): Promise<void> {
   const resolution = await getPendingAlternativeResolution(phone);
@@ -636,18 +624,25 @@ async function searchAlternativesForNextItem(orderNumber: string, phone: string)
   }
 
   const messages = await resolveMessages(phone);
-  const options = await searchAlternativeProducts(phone, {
+  const { part, options } = await searchAlternativeProducts(phone, {
     searchQuery: item.searchQuery ?? null,
     rejectedProductId: item.productId,
     rejectedProductName: item.productName,
     excludeProductIds: [item.productId, ...(item.excludedProductIds || [])],
     partType: order?.part_type ?? null,
+    vehicleId: item.vehicleId ?? null,
   });
 
   if (!options.length) {
-    await declineOrderItem(orderNumber, itemId);
-    await sendReply(phone, messages.agent.noAlternativesFound(item.productName));
-    await advanceAlternativeResolution(orderNumber, phone);
+    await savePendingWaitlistOffer(phone, {
+      productId: item.productId,
+      productName: item.productName,
+      orderItem: { orderNumber, itemId },
+    });
+    await sendReplyButtons(phone, messages.agent.noAlternativesFound(item.productName), messages.agent.noStockFoundButtons, [
+      WAITLIST_JOIN_ID,
+      WAITLIST_DECLINE_ID,
+    ]);
     return;
   }
 
@@ -655,9 +650,8 @@ async function searchAlternativesForNextItem(orderNumber: string, phone: string)
   await savePendingAlternativeOffer(phone, { orderNumber, itemId });
   await sendReplyList(
     phone,
-    // Name the part the way the customer asked for it, not the rejected
-    // product's catalog name.
-    messages.agent.alternativesListBody(item.searchQuery ?? item.productName, options.length),
+    // The plain part name, not the rejected product's full catalog name.
+    messages.agent.alternativesListBody(part, options.length),
     messages.agent.searchListButton(),
     buildAlternativeListRows(options, messages.agent.alternativeSkipOption())
   );
@@ -900,13 +894,13 @@ export async function processStockUnavailableChoice(
   if (isYes) {
     await clearPendingStockUnavailableOffer(phone);
     const order = await getOrderRaw(offer.orderNumber);
-    const searchQuery: string | null = order?.search_query ?? null;
-    const options = await searchAlternativeProducts(phone, {
-      searchQuery,
+    const { part, options } = await searchAlternativeProducts(phone, {
+      searchQuery: order?.search_query ?? null,
       rejectedProductId: offer.productId,
       rejectedProductName: offer.productName,
       excludeProductIds: [offer.productId],
       partType: order?.part_type ?? null,
+      vehicleId: order?.vehicle_id ?? null,
     });
     if (!options.length) {
       await sendReplyButtons(phone, messages.agent.noStockFound(), messages.agent.noStockFoundButtons, [
@@ -923,9 +917,8 @@ export async function processStockUnavailableChoice(
     await savePendingAlternativeOffer(phone, { orderNumber: offer.orderNumber });
     await sendReplyList(
       phone,
-      // Name the part the way the customer asked for it, not the rejected
-      // product's catalog name.
-      messages.agent.searchListBody(options.length, searchQuery ?? offer.productName, customerName),
+      // The plain part name, not the rejected product's full catalog name.
+      messages.agent.searchListBody(options.length, part, customerName),
       messages.agent.searchListButton(),
       buildProductListRows(options)
     );
@@ -1055,21 +1048,30 @@ const WAITLIST_YES_EXTRA = /\b(add\s*me|notify\s*me|wait\s*list|waitlist|join\s*
 export async function processWaitlistOptIn(
   phone: string,
   reply: string,
-  offer: { productId: number; productName: string; query?: string }
+  offer: PendingWaitlistOffer
 ): Promise<boolean> {
   const messages = await resolveMessages(phone);
   const isYes = isAffirmativeReply(reply, WAITLIST_YES_EXTRA);
   const isNo = isNegativeReply(reply);
+  // A line of a multi-item order leaves the order either way, and the order goes on.
+  const continueOrder = async (): Promise<void> => {
+    if (!offer.orderItem) return;
+    await declineOrderItem(offer.orderItem.orderNumber, offer.orderItem.itemId);
+    await advanceAlternativeResolution(offer.orderItem.orderNumber, phone);
+  };
 
   if (isYes) {
     await addToWaitlist(offer.productId, phone);
     await clearPendingWaitlistOffer(phone);
     await sendReply(phone, messages.agent.waitlistConfirmed(offer.query ?? offer.productName));
+    await continueOrder();
     return true;
   }
   if (isNo) {
     await clearPendingWaitlistOffer(phone);
-    await sendReply(phone, messages.agent.waitlistDeclined());
+    // The order's own "moved forward without…" message answers a declined line.
+    if (!offer.orderItem) await sendReply(phone, messages.agent.waitlistDeclined());
+    await continueOrder();
     return true;
   }
   return false;
@@ -1163,8 +1165,8 @@ export async function notifyWaitlistedCustomers(restockNotifications: RestockNot
         const locale = await resolveLocale(phone);
         const messages = getMessages(locale);
 
-        const vehicles = await getCustomerVehicles(phone);
-        const vehicleSummary = vehicles.length ? `${vehicles[0].make} ${vehicles[0].model} ${vehicles[0].year}` : null;
+        const vehicle = await resolveOrderedVehicle(phone, product);
+        const vehicleSummary = vehicle ? `${vehicle.make} ${vehicle.model} ${vehicle.year}` : null;
 
         // Explicit ids so the tap is handled in code (handleRestockButton),
         // never left to the agent to interpret.

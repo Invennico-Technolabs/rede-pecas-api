@@ -48,6 +48,8 @@ export interface OrderItemEntry {
   // The customer's search phrase this line was picked from — re-run for the
   // alternatives search when admin marks it unavailable.
   searchQuery?: string | null;
+  // The customer's vehicle this line is for (vehicles.id).
+  vehicleId?: number | null;
 }
 
 const STOCK_STATUS_CASE_SQL = `
@@ -102,12 +104,13 @@ export async function createOrder(
   item: Product,
   partType: string | null = null,
   searchQuery: string | null = null,
-  service: OrderServiceSnapshot | null = null
+  service: OrderServiceSnapshot | null = null,
+  vehicleId: number | null = null
 ): Promise<void> {
   await db.query(
-    `INSERT INTO orders (number, customer_phone, product_id, supplier_id, quantity, unit_price, part_type, search_query, service_name, service_price, status, created_at)
-     VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9, 'awaiting_payment', NOW())`,
-    [orderNumber, phone, item.id, item.supplier_id, item.price, partType, searchQuery, service?.name ?? null, service?.price ?? null]
+    `INSERT INTO orders (number, customer_phone, product_id, supplier_id, quantity, unit_price, part_type, search_query, service_name, service_price, vehicle_id, status, created_at)
+     VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9, $10, 'awaiting_payment', NOW())`,
+    [orderNumber, phone, item.id, item.supplier_id, item.price, partType, searchQuery, service?.name ?? null, service?.price ?? null, vehicleId]
   );
 }
 
@@ -115,6 +118,7 @@ export interface MultiItemDraft {
   product: Product;
   service: OrderServiceSnapshot | null;
   query?: string;
+  vehicleId?: number | null;
 }
 
 /**
@@ -144,6 +148,7 @@ export async function createMultiItemOrder(
     servicePrice: draft.service?.price ?? null,
     availabilityStatus: 'pending',
     searchQuery: draft.query ?? null,
+    vehicleId: draft.vehicleId ?? null,
   }));
 
   await db.query(

@@ -905,6 +905,9 @@ BEGIN
   END IF;
 END $$;
 
+-- The customer's vehicle a single-product order is for (multi-item: items[].vehicleId).
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS vehicle_id INT REFERENCES vehicles(id) ON DELETE SET NULL;
+
 -- Customer registration and vehicle ID are now independent state machines (see
 -- CLAUDE.md "The message pipeline") — 'awaiting_vehicle_id' no longer exists as a
 -- registration_status value. Idempotent: a no-op once every row has been migrated.

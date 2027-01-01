@@ -97,6 +97,29 @@ export const getPendingVehicleConfirm = (phone: string): Promise<PendingVehicleC
  */
 export const clearPendingVehicleConfirm = (phone: string): Promise<void> => deleteKey(`vehicleConfirm:${phone}`);
 
+// --- Vehicle the customer is buying for --------------------------------------
+
+/**
+ * Remembers which saved vehicle the customer is buying for. Set through
+ * vehicle.service's selectVehicle, which also drops the previous car's results.
+ */
+export const saveSelectedVehicleId = (phone: string, vehicleId: number): Promise<void> =>
+  setJSON(`selectedVehicle:${phone}`, vehicleId);
+
+/**
+ * Retrieves the id of the vehicle the customer is buying for, if one was chosen.
+ */
+export const getSelectedVehicleId = (phone: string): Promise<number | null> => getJSON(`selectedVehicle:${phone}`);
+
+/** Deletes the last search's offers and out-of-stock match (and the offers' timestamp). */
+export async function clearSearchLeftovers(phone: string): Promise<void> {
+  await Promise.all([
+    deleteKey(`ai_last_offers:${phone}`),
+    deleteKey(`ai_last_offers_at:${phone}`),
+    deleteKey(`ai_last_oos:${phone}`),
+  ]);
+}
+
 // --- Vehicle document photo the customer chose to send ----------------------
 
 /**
@@ -199,17 +222,24 @@ export const clearPendingAlternativeResolution = (phone: string): Promise<void> 
 
 // --- Waitlist / restock / service / stock-unavailable offers ---------------
 
-type WaitlistOffer = { productId: number; productName: string; query?: string };
+export type PendingWaitlistOffer = {
+  productId: number;
+  productName: string;
+  query?: string;
+  // Set when the offer is for an unavailable line of a multi-item order: the
+  // order waits for the answer, then continues without that line.
+  orderItem?: { orderNumber: string; itemId: number };
+};
 
 /**
  * Stores the out-of-stock product a customer was just offered to join the waitlist for, awaiting their yes/no reply.
  */
-export const savePendingWaitlistOffer = (phone: string, offer: WaitlistOffer): Promise<void> => setJSON(`waitlist:${phone}`, offer);
+export const savePendingWaitlistOffer = (phone: string, offer: PendingWaitlistOffer): Promise<void> => setJSON(`waitlist:${phone}`, offer);
 
 /**
  * Retrieves the pending waitlist offer for a phone, if one is still awaiting a reply.
  */
-export const getPendingWaitlistOffer = (phone: string): Promise<WaitlistOffer | null> => getJSON(`waitlist:${phone}`);
+export const getPendingWaitlistOffer = (phone: string): Promise<PendingWaitlistOffer | null> => getJSON(`waitlist:${phone}`);
 
 /**
  * Removes the pending waitlist offer for a phone once the customer has replied.
@@ -342,14 +372,15 @@ export const claimAgentUnavailableNotice = (phone: string): Promise<boolean> =>
 // results list and a waitlist offer. Order-in-progress keys (altOffer,
 // altResolution, stockUnavailable, restockOrder) and the conversation-wide
 // ones (locale, chatlog) are deliberately kept.
-const SEARCH_SESSION_KEYS = ['options', 'waitlist'];
-
 /**
  * Clears the finished search, so a stale results list or waitlist offer from
- * it can't catch the customer's next message.
+ * it can't catch the customer's next message. A waitlist offer for a line of
+ * an open order stays: that order is waiting for its answer.
  */
 export async function resetSearchSession(phone: string): Promise<void> {
-  await Promise.all(SEARCH_SESSION_KEYS.map((prefix) => deleteKey(`${prefix}:${phone}`)));
+  await clearPendingOptions(phone);
+  const waitlistOffer = await getPendingWaitlistOffer(phone);
+  if (!waitlistOffer?.orderItem) await clearPendingWaitlistOffer(phone);
 }
 
 // --- Chat transcript --------------------------------------------------------

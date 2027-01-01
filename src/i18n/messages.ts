@@ -447,7 +447,8 @@ const pt: Messages = {
     alternativeCheckingStock: (productName) =>
       `✅ Escolheste *${productName}*.\n\nVou só confirmar a disponibilidade com o fornecedor — já volto! ⏳`,
     noAlternativesFound: (productName) =>
-      `Desculpa, não encontrei nenhuma alternativa para *${productName}* no momento — vou deixá-lo de fora do teu pedido.`,
+      `Desculpa, não encontrei nenhuma alternativa para *${productName}* no momento. 😔\n\n` +
+      `Queres entrar na lista de espera? Avisamos-te assim que estiver disponível.`,
     searchListBody: (count, part, name) =>
       `Boas notícias, ${name}! 🙌 Encontrei ${count} opção(ões) de *${part}*. Escolhe uma abaixo 👇`,
     searchListButton: () => 'Ver opções',
@@ -922,7 +923,8 @@ const en: Messages = {
     alternativeCheckingStock: (productName) =>
       `✅ You picked *${productName}*.\n\nLet me just confirm it's available with the supplier — I'll be right back! ⏳`,
     noAlternativesFound: (productName) =>
-      `Sorry, I couldn't find any alternatives for *${productName}* right now — I'll leave it out of your order.`,
+      `Sorry, I couldn't find any alternatives for *${productName}* right now. 😔\n\n` +
+      `Would you like to join the waitlist? We'll message you as soon as it's available.`,
     searchListBody: (count, part, name) =>
       `Good news, ${name}! 🙌 I found ${count} option(s) for *${part}*. Which one works best for you? 👇`,
     searchListButton: () => 'View options',
