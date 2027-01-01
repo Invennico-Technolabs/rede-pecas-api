@@ -253,7 +253,7 @@ export async function getOrCreateSupplierByName(
   phone?: string | null
 ): Promise<number> {
   const { rows } = await db.query(
-    'SELECT id FROM suppliers WHERE name ILIKE $1 LIMIT 1',
+    'SELECT id FROM suppliers WHERE lower(trim(name)) = lower(trim($1)) ORDER BY id LIMIT 1',
     [name]
   );
   if (rows.length) return rows[0].id;
@@ -266,24 +266,28 @@ export async function getOrCreateSupplierByName(
 }
 
 /**
- * Finds an existing `suppliers` row by name (excluding the product's current
- * supplier), or inserts a new one, used when an admin edit changes a product's supplier details.
+ * Saves the supplier details an admin edited on a product, never creating a
+ * supplier. A name that belongs to another supplier moves the product to that
+ * one (its own details stay as they are); anything else updates the current
+ * supplier in place. Returns the id of the supplier the product now belongs to.
  */
-export async function resolveSupplierForProductEdit(
+export async function applySupplierEdit(
+  currentSupplierId: number,
   name: string,
   address: string | null,
-  phone: string | null,
-  currentSupplierId: number
+  phone: string | null
 ): Promise<number> {
   const { rows } = await db.query(
-    'SELECT id FROM suppliers WHERE name ILIKE $1 AND id != $2 LIMIT 1',
+    'SELECT id FROM suppliers WHERE lower(trim(name)) = lower(trim($1)) ORDER BY (id = $2) DESC, id LIMIT 1',
     [name, currentSupplierId]
   );
-  if (rows.length) return rows[0].id;
+  if (rows.length && rows[0].id !== currentSupplierId) return rows[0].id;
 
-  const inserted = await db.query(
-    'INSERT INTO suppliers (name, province, phone) VALUES ($1, $2, $3) RETURNING id',
-    [name, address || null, phone || null]
-  );
-  return inserted.rows[0].id;
+  await db.query('UPDATE suppliers SET name = $2, province = $3, phone = $4 WHERE id = $1', [
+    currentSupplierId,
+    name.trim(),
+    address || null,
+    phone || null,
+  ]);
+  return currentSupplierId;
 }

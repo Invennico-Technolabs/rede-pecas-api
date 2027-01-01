@@ -4,7 +4,7 @@ import { catchAsync } from '../utils/catchAsync.js';
 import { ApiError } from '../utils/ApiError.js';
 import * as productService from '../services/product.service.js';
 import { getAllProducts, getProductByIdAnyStatus, updateProduct, hardDeleteProduct, Product } from '../models/product.model.js';
-import { resolveSupplierForProductEdit } from '../models/supplier.model.js';
+import { applySupplierEdit } from '../models/supplier.model.js';
 import { addImagesToLibrary, attachImageToRecord, parseImageNames, toBulkResponseData } from '../services/catalogImage.service.js';
 
 /**
@@ -44,7 +44,7 @@ export const getProductHandler = catchAsync(async (req: Request, res: Response) 
 /**
  * Backs the admin product-update endpoint — applies whichever product fields
  * were supplied to the `products` row, resolving/creating a new supplier row via
- * `resolveSupplierForProductEdit` when the supplier name/address/phone changed, then returns the refreshed product.
+ * `applySupplierEdit` when the supplier name/address/phone changed, then returns the refreshed product.
  */
 export const updateProductHandler = catchAsync(async (req: Request, res: Response) => {
   const id = Number(req.params.id);
@@ -124,11 +124,19 @@ export const updateProductHandler = catchAsync(async (req: Request, res: Respons
       (targetPhone || null) !== (existing.supplier_phone || null);
 
     if (supplierChanged && targetName) {
-      fields.supplier_id = await resolveSupplierForProductEdit(targetName, targetAddress, targetPhone, existing.supplier_id);
+      const supplierId = await applySupplierEdit(existing.supplier_id, targetName, targetAddress, targetPhone);
+      if (supplierId !== existing.supplier_id) fields.supplier_id = supplierId;
     }
   }
 
-  await updateProduct(id, fields);
+  try {
+    await updateProduct(id, fields);
+  } catch (error: any) {
+    if (error?.code === '23505' && fields.supplier_id) {
+      throw new ApiError(409, `${supplierName} already sells this product. Edit that supplier's own entry instead.`);
+    }
+    throw error;
+  }
   const updated = await getProductByIdAnyStatus(id);
 
   // Back in stock from the panel (quantity 0 -> more, or re-activated with

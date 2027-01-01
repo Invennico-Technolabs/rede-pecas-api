@@ -50,6 +50,7 @@ import { isAiBudgetAvailable, recordAiUsage } from './aiUsage.service.js';
 import { deleteKey, getJSON, SESSION_TTL, setJSON } from './cache.service.js';
 import { thinkingOff } from '../utils/claude.js';
 import { getAiSettings } from './aiSettings.service.js';
+import { getMessages } from '../i18n/messages.js';
 
 interface PendingBasket {
   part_type: string | null;
@@ -135,7 +136,7 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
      * Images are attached by the system from our catalogue: pass the image_url exactly as search_catalog returned it, NEVER a placeholder or invented URL.
      * If 2+ results have a non-empty image_url, use reply_carousel (which automatically falls back to reply_list using the card's title field = product name).
      * If 1 result has a non-empty image_url for the current requested product, use reply_buttons with header_image_url and button title = short product name or "Order".
-     * Products with photo_count > 1 get a "📷 Mais fotos" button on their card/image header automatically (do NOT add it yourself). On "[tap_id: more_photos_<id>]" the system has already sent the photos (see its [SYSTEM NOTE]): just ask ONCE with reply_buttons whether they want it (id select_offer_<id>). When the customer types a request to see more photos of a product, call send_product_photos with that offer_id, then ask the same way. Never describe photos you have not sent.
+     * Products with photo_count > 1 get a "📷 Mais fotos" button on their card/image header automatically (do NOT add it yourself). On "[tap_id: more_photos_<id>]" the system has already sent the photos (see its [SYSTEM NOTE]): just ask ONCE with reply_buttons whether they want it (id select_offer_<id>). When the customer types a request for (more) photos, take the offer_id from last_shown_products in LIVE_STATE_SNAPSHOT: one product there → call send_product_photos for it right away, then ask the same way; several and they did not say which → ask with reply_list, one row per product, id more_photos_<offer_id>. Never search again or say you have no photos when extra_photos is above 0. Never describe photos you have not sent.
      * Otherwise, use reply_list (up to 3 results for the current requested product, showing product name as title, and SKU + price AOA + delivery time in description).
 5. Out of Stock / Not Found (BEFORE an order exists):
    - If search_catalog finds nothing in the chosen part_type, offer via reply_buttons: "Switch part type" (then re-ask part type via reply_list) and either "Join waitlist" (only if outOfStockMatch exists — call join_waitlist on confirmation) or "Check with suppliers" (when nothing matched at all — call submit_supplier_inquiry on confirmation).
@@ -153,7 +154,8 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
    - [tap_id: order_profile_edit] → ask Individual or Company via reply_buttons, then collect the details again.
    - [tap_id: customer_type_individual] / [tap_id: customer_type_company] → save_customer_profile with that customer_type.
    - Company: NIF is required, then the delivery address. Individual: the delivery address, then ask whether they want a NIF on the invoice (optional — "no" is fine).
-   - Ask for the address with reply_location_request. A "[Shared location: lat, lng (name) - address]" message is their address: if it has a place name or address, save that text as the address; if it is only coordinates, ask for a nearby landmark (ponto de referência) and save "Ref. <landmark>". Never save raw coordinates as the address — the system stores them automatically.
+   - Delivery address, ALWAYS in this order: (1) ask for the location pin with reply_location_request; (2) when "[Shared location: …]" arrives, thank them and ask with reply_text for the written address (street, number, neighbourhood, a landmark if useful), even if the pin shows a place name; (3) save their written answer with save_customer_profile. The system stores the pin's coordinates with it: never write coordinates as the address. If pin_waiting_for_address is true in LIVE_STATE_SNAPSHOT, the pin is already in: never ask for it again.
+   - If they type an address before sending a pin, call save_customer_profile with it: the result says whether it was saved or the pin is still needed. Say something is saved ONLY when the result has it in "saved" or "updated"; when it was refused, tell them the reason.
    - Save each answer with save_customer_profile; once type, address and (company) NIF are saved, call send_proforma_and_payment_options with that exact order number.
 8. Payment: send_proforma_and_payment_options ALREADY sends the payment-method buttons with the proforma, so never send your own after it. When the customer names a method in words, call select_payment_method, which sends the payment instructions. Only if they ask to see the methods again while an order is 'awaiting_payment_method', send reply_buttons with ids pay_bank_transfer, pay_multicaixa and pay_mobile_pos.
 9. Order Statuses & Approved Orders:
@@ -641,7 +643,7 @@ async function answerPendingChoice(
     case 'alternatives_or_waitlist': {
       if (choice === 'option') return false;
       const customer = await getCustomerByPhone(phone);
-      const firstName = customer?.name?.split(' ')[0] || 'Cliente';
+      const firstName = customer?.name?.split(' ')[0] || getMessages(customer?.locale === 'en' ? 'en' : 'pt').common.customerFallbackName;
       return productService.processStockUnavailableChoice(phone, choice, pending.offer, firstName);
     }
     case 'waitlist_opt_in':
@@ -1011,7 +1013,7 @@ async function buildStateContext(phone: string): Promise<{
       [phone]
     ),
     getJSON<PendingBasket>(`ai_basket:${phone}`),
-    getJSON<Array<{ offer_id: number }>>(`ai_last_offers:${phone}`),
+    getJSON<LastOffer[]>(`ai_last_offers:${phone}`),
     getJSON<number>(`ai_last_offers_at:${phone}`),
   ]);
 
@@ -1022,7 +1024,12 @@ async function buildStateContext(phone: string): Promise<{
   }
 
   const pendingChoice = await getPendingChoice(phone);
-  const selectedVehicle = await vehicleService.getSelectedVehicle(phone);
+  const [selectedVehicle, sharedPin, lastShownIds] = await Promise.all([
+    vehicleService.getSelectedVehicle(phone),
+    sessionService.getSharedLocation(phone),
+    getJSON<number[]>(`ai_last_shown:${phone}`),
+  ]);
+  const lastShown = (lastOffers ?? []).filter((o) => lastShownIds?.includes(o.offer_id));
   const state = deriveConversationState({
     customer,
     vehicleCount: vehicles.length,
@@ -1046,6 +1053,9 @@ async function buildStateContext(phone: string): Promise<{
           customer_type: customer.customer_type,
           nif: customer.nif,
           address: customer.address,
+          address_has_pin: customer.address_lat !== null,
+          // Shared but not stored yet: the written address is the next question.
+          pin_waiting_for_address: !!sharedPin,
         }
       : null,
     vehicles: vehicles.map((v) => ({
@@ -1057,6 +1067,7 @@ async function buildStateContext(phone: string): Promise<{
       engine_number: v.engine_number,
     })),
     selected_vehicle: selectedVehicle ? { id: selectedVehicle.id, label: vehicleLabel(selectedVehicle) } : null,
+    last_shown_products: lastShown.map((o) => ({ offer_id: o.offer_id, name: o.name, extra_photos: Math.max((o.image_urls?.length ?? 0) - 1, 0) })),
     pending_basket: pendingBasket ?? null,
     pending_choice: pendingChoice?.description ?? null,
     active_orders: ordersRes.rows,
@@ -1343,6 +1354,26 @@ async function canonicalOfferIds(phone: string, ids: string[]): Promise<string[]
   });
 }
 
+/** The list-opening button label, in the customer's language whatever the model wrote. */
+async function listButtonText(phone: string, text: unknown): Promise<string> {
+  const en = (await getCustomerByPhone(phone))?.locale === 'en';
+  const label = String(text ?? '').trim();
+  const otherLanguage = en ? /[ãõçáéíóúâêô]|\b(ver|escolher|selecionar|abrir|menu de)\b/i : /\b(view|see|options?|choose|select|pick|open)\b/i;
+  if (label && !otherLanguage.test(label)) return label;
+  return en ? 'View options' : 'Ver opções';
+}
+
+/**
+ * A product card's text with the product name on top. Cards have no title of
+ * their own, and the model often wrote only the reference, price and delivery.
+ */
+function withProductName(body: string, offer: LastOffer | undefined): string {
+  if (!offer) return body;
+  const plain = (s: string) => s.replace(/\*/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const name = plain(offer.reference ? offer.name.replace(offer.reference, '') : offer.name);
+  return plain(body).includes(name) ? body : `*${offer.name}*\n${body}`;
+}
+
 /** An error when a customer-facing text carries an internal tag. */
 function internalTagError(body: string): string | null {
   if (/\[(SELECTED_OFFER_ID|tap_id|SYSTEM)\b/i.test(body) || /\[(list|carousel|template)\s*:/i.test(body)) {
@@ -1485,7 +1516,7 @@ async function executeTool(
       }
       await sendWhatsAppButtons(
         phone,
-        body,
+        media ? withProductName(body, headerOffer) : body,
         titles,
         ids,
         media ? { type: 'image', ...media } : undefined
@@ -1496,7 +1527,7 @@ async function executeTool(
 
     case 'reply_list': {
       const body = normalizeWhatsAppText(String(input.body || '').trim());
-      const buttonText = String(input.button_text || 'Opções').trim();
+      const buttonText = await listButtonText(phone, input.button_text);
       const rows = Array.isArray(input.rows) ? input.rows.slice(0, 10) : [];
       if (!body || !rows.length) return { ok: false, error: 'body and 1-10 rows required' };
       const tagError = internalTagError(body);
@@ -1571,7 +1602,7 @@ async function executeTool(
     case 'reply_carousel': {
       const body = normalizeWhatsAppText(String(input.body || '').trim());
       const cards = Array.isArray(input.cards) ? input.cards.slice(0, 10) : [];
-      const fallbackBtn = String(input.fallback_list_button_text || 'Ver opções').trim();
+      const fallbackBtn = await listButtonText(phone, input.fallback_list_button_text);
       if (!body || cards.length < 2) return { ok: false, error: 'body and at least 2 cards required' };
 
       const offersById = await getLastOffersById(phone);
@@ -1600,6 +1631,7 @@ async function executeTool(
             media: await resolveMediaTarget(trustedImageUrl(offer, c.image_url)),
             extraButton: await morePhotosButton(phone, offer),
             bodyText,
+            cardBody: withProductName(bodyText, offer).slice(0, 160),
             buttonId,
             buttonTitle,
             displayTitle,
@@ -1620,7 +1652,7 @@ async function executeTool(
               resolvedCards.map((c) => ({
                 imageUrl: c.media!.link,
                 mediaId: c.media!.id,
-                bodyText: c.bodyText,
+                bodyText: c.cardBody,
                 buttonId: c.buttonId,
                 buttonTitle: c.buttonTitle,
                 ...(withExtra && c.extraButton ? { extraButton: c.extraButton } : {}),
@@ -1638,7 +1670,7 @@ async function executeTool(
       for (const c of resolvedCards) {
         if (c.media?.id) {
           try {
-            await sendWhatsAppImage(phone, c.media.id, `${c.displayTitle}\n${c.bodyText}`);
+            await sendWhatsAppImage(phone, c.media.id, c.cardBody);
           } catch {
             // Best-effort image preview before list fallback
           }
@@ -1662,6 +1694,7 @@ async function executeTool(
       const body = normalizeWhatsAppText(String(input.body || '').trim());
       if (!body) return { ok: false, error: 'Empty body' };
       await sendWhatsAppLocationRequest(phone, body);
+      await sessionService.countPinRequest(phone);
       state.replySent = true;
       return { ok: true, sent: 'location_request' };
     }
@@ -1700,32 +1733,43 @@ async function executeTool(
           updates.nif = nif;
         }
       }
-      // The same address sent again (e.g. alongside the NIF) is not a change:
-      // re-saving it would clear the pin shared with it.
-      const savedAddress = savedCustomer?.address?.trim().toLowerCase();
-      if (
-        typeof input.address === 'string' &&
-        input.address.trim() &&
-        input.address.trim().toLowerCase() !== savedAddress
-      ) {
-        const addr = input.address.trim();
-        const check = await validationService.validateFreeText('address', addr);
-        if (!check.valid) {
-          errors.push(check.reason || 'Invalid address.');
+      // The location pin comes first: it gives the real coordinates, and the
+      // written address is then stored with it. The same address sent again
+      // (e.g. alongside the NIF) without a new pin is not a change.
+      const address = typeof input.address === 'string' ? input.address.trim() : '';
+      const pin = address ? await sessionService.getSharedLocation(phone) : null;
+      if (address && (pin || address.toLowerCase() !== savedCustomer?.address?.trim().toLowerCase())) {
+        // After two requests the customer clearly can't send a pin (WhatsApp Web
+        // doesn't show the button), so the written address is accepted alone.
+        const pinStillNeeded = !pin && (await sessionService.getPinRequests(phone)) < 2;
+        // With a pin the coordinates locate it; the text only has to be readable.
+        const readable = address.length >= 4 && /\p{L}{3}/u.test(address);
+        const check =
+          pin || pinStillNeeded || !readable
+            ? { valid: readable, reason: 'It is too short or has no street or place name.' }
+            : await validationService.validateFreeText('address', address);
+        if (pinStillNeeded) {
+          errors.push(
+            'Address NOT saved: the location pin comes first. Send reply_location_request now, saying the pin gives the driver the exact place and that you will ask for the written address right after.'
+          );
+        } else if (!check.valid) {
+          errors.push(`Address NOT saved: ${check.reason || 'it does not look like a real address.'} Tell the customer why and ask for the street, number and neighbourhood.`);
         } else {
-          updates.address = addr;
-          // A pin shared in the last 30 min belongs to this address; with no
-          // pin the old coordinates would point somewhere else, so clear them.
-          const pin = await sessionService.getSharedLocation(phone);
+          updates.address = address;
+          // No pin: the old coordinates would point somewhere else, so clear them.
           updates.address_lat = pin?.latitude ?? null;
           updates.address_lng = pin?.longitude ?? null;
         }
       }
 
-      if (errors.length) return { ok: false, errors };
       if (Object.keys(updates).length) {
         await updateCustomer(phone, updates);
-        if ('address' in updates) await sessionService.clearSharedLocation(phone);
+        if ('address' in updates) {
+          await Promise.all([sessionService.clearSharedLocation(phone), sessionService.clearPinRequests(phone)]);
+        }
+      }
+      if (errors.length) {
+        return { ok: false, saved: updates, errors, next: 'Only the fields in "saved" were saved. Never tell the customer that anything else was saved.' };
       }
       return { ok: true, updated: updates };
     }
@@ -1924,6 +1968,7 @@ async function executeTool(
         const mergedOffers = Array.from(mergedMap.values()).slice(-30);
         await setJSON(`ai_last_offers:${phone}`, mergedOffers, SESSION_TTL);
         await setJSON(`ai_last_offers_at:${phone}`, Date.now(), SESSION_TTL);
+        await setJSON(`ai_last_shown:${phone}`, mapped.map((o) => o.offer_id), SESSION_TTL);
 
         const existingIds = new Set(state.turnOffers.map((o) => o.offer_id));
         for (const item of mapped) {
@@ -2150,7 +2195,7 @@ async function executeTool(
 
       const customerName = customer?.name || 'Cliente';
 
-      await createAlert('supplier_inquiry', null, `Supplier inquiry from ${phone}: ${query}`);
+      await createAlert('supplier_inquiry', null, (m) => m.admin.supplierInquiryAlert(phone, query));
       await notifyAdminsWithTemplate(
         ({ admin: m }) => ({
           templateName: 'admin_general_alert',

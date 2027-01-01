@@ -65,12 +65,15 @@ const STOCK_STATUS_CASE_SQL = `
 // back transparently to the legacy single-product columns when `items` is
 // NULL, so single-product orders (the overwhelming majority) are completely
 // unaffected — only orders.items IS NOT NULL ever takes the multi-item branch.
+// A basket's total counts the parts still waiting for the admin too, so the
+// list shows what was requested instead of 0; the panel labels it as not
+// confirmed. What the customer pays (getOrderAmount) is confirmed parts only.
 const ITEMS_PRICE_CASE_SQL = `
     CASE
       WHEN o.items IS NOT NULL THEN (
         SELECT COALESCE(SUM((elem->>'unitPrice')::numeric + COALESCE((elem->>'servicePrice')::numeric, 0)), 0)
         FROM jsonb_array_elements(o.items) elem
-        WHERE elem->>'availabilityStatus' = 'available'
+        WHERE elem->>'availabilityStatus' IN ('available', 'pending')
       )
       ELSE (o.unit_price + COALESCE(o.service_price, 0))
     END AS price`;
@@ -79,7 +82,7 @@ const ITEMS_PART_CASE_SQL = `
     CASE
       WHEN o.items IS NOT NULL THEN
         (o.items->0->>'productName') ||
-        CASE WHEN jsonb_array_length(o.items) > 1 THEN ' +' || (jsonb_array_length(o.items) - 1) || ' more' ELSE '' END
+        CASE WHEN jsonb_array_length(o.items) > 1 THEN ' +' || (jsonb_array_length(o.items) - 1) || '' ELSE '' END
       ELSE p.name
     END AS part`;
 
@@ -468,7 +471,7 @@ export async function hideApprovedOrder(orderNumber: string): Promise<HideOrderR
  * formats the result as an `RP-<year>-<seq>` order number.
  */
 export async function generateOrderNumber(): Promise<string> {
-  const year = new Date().getFullYear();
+  const year = new Date().getUTCFullYear();
   const result = await db.query(
     `INSERT INTO order_counters (year, last_number)
      VALUES ($1, 1)
@@ -496,7 +499,7 @@ export async function getOrdersPendingApproval(): Promise<OrderInfo[]> {
       ${ITEMS_SUPPLIER_CASE_SQL},
       o.items,
       o.payment_method,
-      to_char(o.created_at, 'DD/MM/YYYY HH24:MI') AS time,
+      to_char(o.created_at, 'DD/MM/YYYY HH24:MI "UTC"') AS time,
       (o.payment_proof_media_id IS NOT NULL) AS has_proof,
       o.payment_proof_media_type,
       (o.payment_method = 'bank_transfer' OR o.payment_method = 'bank_deposit' OR o.payment_method = 'multicaixa_express') AS requires_proof,
@@ -535,7 +538,7 @@ export async function getOrdersPendingStockConfirmation(): Promise<any[]> {
       ps.id AS product_id, ${ITEMS_PART_CASE_SQL}, ${ITEMS_REFERENCE_CASE_SQL},
       ${ITEMS_SUPPLIER_CASE_SQL},
       o.items,
-      to_char(o.created_at, 'DD/MM/YYYY HH24:MI') AS time,
+      to_char(o.created_at, 'DD/MM/YYYY HH24:MI "UTC"') AS time,
       'pending' AS stock_status,
       EXTRACT(EPOCH FROM (NOW() - o.created_at)) / 60 AS waiting_minutes
     FROM orders o
@@ -584,7 +587,7 @@ export async function getOrdersAwaitingAdminReminder(minMinutes: number): Promis
             CASE
               WHEN o.items IS NOT NULL THEN
                 (o.items->0->>'productName') ||
-                CASE WHEN jsonb_array_length(o.items) > 1 THEN ' +' || (jsonb_array_length(o.items) - 1) || ' more' ELSE '' END
+                CASE WHEN jsonb_array_length(o.items) > 1 THEN ' +' || (jsonb_array_length(o.items) - 1) || '' ELSE '' END
               ELSE p.name
             END AS product_name,
             COALESCE(split_part(c.name, ' ', 1), 'Cliente') AS customer_first_name
@@ -624,7 +627,7 @@ export async function getOrdersApproved(range: 'today' | 'all' = 'all'): Promise
       (o.service_name IS NOT NULL) AS service_offered,
       ${ITEMS_PART_CASE_SQL},
       o.items,
-      to_char(o.approved_at, 'DD/MM/YYYY HH24:MI') AS time,
+      to_char(o.created_at, 'DD/MM/YYYY HH24:MI "UTC"') AS time, o.approved_at AS updated_at,
       (o.payment_proof_media_id IS NOT NULL) AS has_proof,
       o.payment_proof_media_type,
       'confirmed' AS stock_status
@@ -652,7 +655,7 @@ export async function getOrdersRejected(range: 'today' | 'all' = 'all'): Promise
       (o.service_name IS NOT NULL) AS service_offered,
       ${ITEMS_PART_CASE_SQL},
       o.items,
-      to_char(o.updated_at, 'DD/MM/YYYY HH24:MI') AS time,
+      to_char(o.created_at, 'DD/MM/YYYY HH24:MI "UTC"') AS time, o.updated_at,
       (o.payment_proof_media_id IS NOT NULL) AS has_proof,
       o.payment_proof_media_type,
       CASE WHEN o.status = 'stock_unavailable' THEN 'unavailable' ELSE 'confirmed' END AS stock_status
@@ -696,14 +699,14 @@ const ANALYTICS_PERIOD_CONFIG: Record<AnalyticsPeriod, {
     rangeEndExpr: `date_trunc('day', NOW())`,
     step: '1 day',
     truncUnit: 'day',
-    labelFormat: 'DD Mon',
+    labelFormat: 'DD/MM',
   },
   yearly: {
     rangeStartExpr: `date_trunc('month', NOW()) - interval '11 months'`,
     rangeEndExpr: `date_trunc('month', NOW())`,
     step: '1 month',
     truncUnit: 'month',
-    labelFormat: 'Mon YYYY',
+    labelFormat: 'MM/YYYY',
   },
 };
 

@@ -23,7 +23,7 @@ export async function startOrderProfileCapture(phone: string, orderNumber: strin
 
   const messages = await resolveMessages(phone);
   const customer = await getCustomerByPhone(phone);
-  const firstName = customer?.name?.split(' ')[0] || 'Cliente';
+  const firstName = customer?.name?.split(' ')[0] || messages.common.customerFallbackName;
 
   const hasSavedProfile =
     !!customer?.customer_type &&

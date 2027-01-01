@@ -14,6 +14,8 @@ export interface Messages {
     agentTryAgain: () => string;
     unexpectedFile: () => string;
     unexpectedFileButtons: [string];
+    /** Used in greetings when the customer's name isn't known. */
+    customerFallbackName: string;
   };
   onboarding: {
     welcome: () => string;
@@ -241,6 +243,10 @@ export interface Messages {
     ) => string;
     inactiveCustomerAttempt: (name: string, phone: string) => string;
     agentUnavailable: (name: string, phone: string, reason: AgentUnavailableReason) => string;
+    /** One-line texts for the panel's notification bell. */
+    paymentProofAlert: (orderNumber: string, methodName: string, amount: string, customerPhone: string) => string;
+    inPersonPaymentAlert: (orderNumber: string, methodName: string, amount: string, customerPhone: string) => string;
+    supplierInquiryAlert: (customerPhone: string, query: string) => string;
     supplierInquiry: (name: string, phone: string, vehicle: string, query: string, details: string) => string;
     aiBudgetAlert: (threshold: number, spend: string, budget: string, month: string) => string;
     /** Titles and one-line details that fill the `admin_general_alert` template. */
@@ -290,6 +296,7 @@ const pt: Messages = {
       `📎 Recebemos o teu ficheiro, mas não estávamos à espera de nenhum.\n\n` +
       `Diz-nos por mensagem em que podemos ajudar. Se queres adicionar um veículo, toca no botão abaixo 👇`,
     unexpectedFileButtons: ['Adicionar veículo'],
+    customerFallbackName: 'Cliente',
   },
   /**
    * Customer profile registration flow — welcome/greeting, name/NIF/address
@@ -676,7 +683,7 @@ const pt: Messages = {
       `${customerName} está à espera há 5 minutos pela confirmação de stock de:\n\n` +
       `${productName} · ${orderNumber}\n\n` +
       `Por favor confirma ou recusa o mais rápido possível na plataforma admin da Rede Peças.`,
-    confirmedAck: (orderNumber) => `✅ Confirmado! Factura proforma enviada ao cliente do pedido *${orderNumber}*.`,
+    confirmedAck: (orderNumber) => `✅ Stock confirmado para o pedido *${orderNumber}*. O cliente responde primeiro às perguntas sobre instalação e entrega; depois recebe a proforma e as opções de pagamento.`,
     unavailableAck: (orderNumber) => `⚠️ Pedido *${orderNumber}* marcado como indisponível. Cliente foi notificado.`,
     itemRecordedWaitingOnOthers: (orderNumber) =>
       `✅ Registado para o pedido *${orderNumber}*. Ainda a aguardar a tua confirmação sobre os outros artigos deste pedido — nada foi enviado ao cliente ainda.`,
@@ -724,6 +731,11 @@ const pt: Messages = {
       `🤖 *ASSISTENTE IA INDISPONÍVEL*\n\n` +
       `O cliente *${name}* (${phone}) enviou uma mensagem, mas o assistente IA não conseguiu responder (${AGENT_UNAVAILABLE_REASONS.pt[reason]}).\n\n` +
       `Por favor responda ao cliente directamente no WhatsApp.`,
+    paymentProofAlert: (orderNumber, methodName, amount, customerPhone) =>
+      `Comprovativo de pagamento recebido para o pedido ${orderNumber} (${methodName}, ${amount}) — cliente ${customerPhone}.`,
+    inPersonPaymentAlert: (orderNumber, methodName, amount, customerPhone) =>
+      `Pagamento presencial solicitado para o pedido ${orderNumber} (${methodName}, ${amount}) — cliente ${customerPhone}.`,
+    supplierInquiryAlert: (customerPhone, query) => `Pedido a fornecedores de ${customerPhone}: ${query}`,
     supplierInquiry: (name, phone, vehicle, query, details) =>
       `🔍 *PEDIDO A FORNECEDORES*\n\n` +
       `Cliente: ${name} (${phone})\n` +
@@ -765,6 +777,7 @@ const en: Messages = {
       `📎 We received your file, but we weren't expecting one.\n\n` +
       `Tell us in a message how we can help. If you want to add a vehicle, tap the button below 👇`,
     unexpectedFileButtons: ['Add vehicle'],
+    customerFallbackName: 'Customer',
   },
   /**
    * Customer profile registration flow — welcome/greeting, name/NIF/address
@@ -1152,7 +1165,7 @@ const en: Messages = {
       `${customerName} has been waiting 5 minutes for stock confirmation on:\n\n` +
       `${productName} · ${orderNumber}\n\n` +
       `Please confirm or decline ASAP on the Rede Peças admin platform.`,
-    confirmedAck: (orderNumber) => `✅ Confirmed! Proforma sent to the customer for order *${orderNumber}*.`,
+    confirmedAck: (orderNumber) => `✅ Stock confirmed for order *${orderNumber}*. The customer first answers the installation and delivery questions, then gets the proforma and payment options.`,
     unavailableAck: (orderNumber) => `⚠️ Order *${orderNumber}* marked unavailable. Customer has been notified.`,
     itemRecordedWaitingOnOthers: (orderNumber) =>
       `✅ Recorded for order *${orderNumber}*. Still waiting on your call on the other item(s) in this order — nothing has been sent to the customer yet.`,
@@ -1201,6 +1214,11 @@ const en: Messages = {
       `🤖 *AI ASSISTANT UNAVAILABLE*\n\n` +
       `Customer *${name}* (${phone}) sent a message, but the AI assistant couldn't answer (${AGENT_UNAVAILABLE_REASONS.en[reason]}).\n\n` +
       `Please reply to the customer directly on WhatsApp.`,
+    paymentProofAlert: (orderNumber, methodName, amount, customerPhone) =>
+      `Payment proof received for order ${orderNumber} (${methodName}, ${amount}) — customer ${customerPhone}.`,
+    inPersonPaymentAlert: (orderNumber, methodName, amount, customerPhone) =>
+      `In-person payment requested for order ${orderNumber} (${methodName}, ${amount}) — customer ${customerPhone}.`,
+    supplierInquiryAlert: (customerPhone, query) => `Supplier inquiry from ${customerPhone}: ${query}`,
     supplierInquiry: (name, phone, vehicle, query, details) =>
       `🔍 *SUPPLIER INQUIRY*\n\n` +
       `Customer: ${name} (${phone})\n` +

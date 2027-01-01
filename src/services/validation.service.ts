@@ -69,7 +69,7 @@ export async function validateFreeText(kind: FreeTextFieldKind, value: string, c
       messages: [{
         role: "user",
         content: `${prompt}\n\nRespond ONLY with valid JSON, no additional text:\n` +
-          `{"valid": true or false, "reason": "short one-sentence reason in Portuguese if invalid, otherwise null"}`,
+          `{"valid": true or false, "reason": "short one-sentence reason in English if invalid, otherwise null"}`,
       }],
     });
 

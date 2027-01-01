@@ -352,11 +352,8 @@ async function submitProofForReview(
   await sendReply(phone, customerReply);
 
   const amount = await getOrderAmount(number);
-  const methodName = paymentMethodName(payment_method, await resolveLocale(phone));
-  await createAlert(
-    'payment_proof',
-    number,
-    `Comprovativo de pagamento recebido para o pedido ${number} (${methodName}, ${formatPrice(amount)}) — cliente ${phone}.`
+  await createAlert('payment_proof', number, (m, locale) =>
+    m.admin.paymentProofAlert(number, paymentMethodName(payment_method, locale), formatPrice(amount), phone)
   );
 
   await notifyAdminsPaymentProofReceived(number, phone, mediaId, mediaType, amount, payment_method, customerName);
@@ -473,8 +470,8 @@ export async function approveOrder(orderNumber: string, employeeId: number): Pro
   const fullOrder = details ? { ...order, ...details } : order;
 
   const customer = await getCustomerByPhone(order.customer_phone);
-  const firstName = customer?.name?.split(' ')[0] || 'Cliente';
   const locale = await resolveLocale(order.customer_phone);
+  const firstName = customer?.name?.split(' ')[0] || getMessages(locale).common.customerFallbackName;
   const mc = getMessages(locale).pdf.invoice;
 
   const invoiceLineItems = fullOrder.items
@@ -513,10 +510,8 @@ async function notifyAgentInPersonPayment(
   amount: number,
   method: PaymentMethod
 ): Promise<void> {
-  await createAlert(
-    'in_person_payment',
-    orderNumber,
-    `Pagamento presencial solicitado para o pedido ${orderNumber} (${method.name}, ${formatPrice(amount)}) — cliente ${customerPhone}.`
+  await createAlert('in_person_payment', orderNumber, (m, locale) =>
+    m.admin.inPersonPaymentAlert(orderNumber, paymentMethodName(method.id, locale), formatPrice(amount), customerPhone)
   );
 
   const customer = await getCustomerByPhone(customerPhone);

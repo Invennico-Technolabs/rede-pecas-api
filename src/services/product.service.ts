@@ -383,7 +383,7 @@ async function finalizeMultiItemOrder(orderNumber: string, items: OrderItemEntry
   const phone = order.customer_phone;
   const messages = await resolveMessages(phone);
   const customer = await getCustomerByPhone(phone);
-  const firstName = customer?.name?.split(' ')[0] || 'Cliente';
+  const firstName = customer?.name?.split(' ')[0] || messages.common.customerFallbackName;
 
   const available = items.filter((i) => i.availabilityStatus === 'available');
   const unavailable = items.filter((i) => i.availabilityStatus === 'unavailable');
@@ -810,8 +810,8 @@ export async function confirmStockAndFinalizeOrder(orderNumber: string): Promise
 
   const phone = order.customer_phone;
   const customer = await getCustomerByPhone(phone);
-  const firstName = customer?.name?.split(' ')[0] || 'Cliente';
   const messages = await resolveMessages(phone);
+  const firstName = customer?.name?.split(' ')[0] || messages.common.customerFallbackName;
   await sendReply(phone, messages.agent.stockConfirmedIntro([order.product_name], firstName));
   await startServiceOffers(phone, orderNumber);
 }
@@ -1115,7 +1115,7 @@ export async function handleOrderChoiceTap(phone: string, replyId: string, custo
       await sendReply(phone, messages.agent.choiceExpired());
       return true;
     }
-    const firstName = customerName?.split(' ')[0] || 'Cliente';
+    const firstName = customerName?.split(' ')[0] || messages.common.customerFallbackName;
     await processStockUnavailableChoice(phone, replyId === STOCK_ALTERNATIVES_ID ? 'yes' : 'no', offer, firstName);
     return true;
   }
@@ -1161,9 +1161,9 @@ export async function notifyWaitlistedCustomers(restockNotifications: RestockNot
     for (const phone of phones) {
       try {
         const customer = await getCustomerByPhone(phone);
-        const firstName = customer?.name?.split(' ')[0] || 'Cliente';
         const locale = await resolveLocale(phone);
         const messages = getMessages(locale);
+        const firstName = customer?.name?.split(' ')[0] || messages.common.customerFallbackName;
 
         const vehicle = await resolveOrderedVehicle(phone, product);
         const vehicleSummary = vehicle ? `${vehicle.make} ${vehicle.model} ${vehicle.year}` : null;

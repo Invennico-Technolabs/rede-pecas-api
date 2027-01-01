@@ -5,17 +5,8 @@ import { createAlert } from '../models/alert.model.js';
 import { notifyAdminsWithTemplate } from './whatsapp.service.js';
 import { sendReply } from './reply.service.js';
 import { resolveMessages } from './customer.service.js';
-import { formatPrice, formatAddressWithMap } from '../utils/helpers.js';
-import { t, type Messages } from '../i18n/messages.js';
-
-/**
- * Formats a Date as DD/MM/YYYY HH:MM for the admin-facing order-status push.
- */
-function formatOrderDate(date: Date): string {
-  const d = new Date(date);
-  return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()} ` +
-    `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-}
+import { formatPrice, formatAddressWithMap, formatDateTime } from '../utils/helpers.js';
+import type { Messages } from '../i18n/messages.js';
 
 /**
  * Builds a numbered parts list for the admin push — one line per item for a
@@ -40,7 +31,7 @@ async function notifyAdminsAndAckCustomer(order: any, customer: Customer | null)
   const customerName = customer?.name || 'Cliente';
   const buildMessage = (m: Messages['admin']) => m.orderStatusRequested(
     order.number,
-    formatOrderDate(order.created_at),
+    formatDateTime(order.created_at) ?? 'N/A',
     order.status,
     buildPartsSummary(order),
     formatPrice(amount),
@@ -49,7 +40,7 @@ async function notifyAdminsAndAckCustomer(order: any, customer: Customer | null)
     formatAddressWithMap(customer?.address, customer?.address_lat, customer?.address_lng, 'N/A')
   );
 
-  await createAlert('order_status_request', order.number, buildMessage(t.admin));
+  await createAlert('order_status_request', order.number, (m) => buildMessage(m.admin));
 
   await notifyAdminsWithTemplate(
     ({ admin: m }) => ({

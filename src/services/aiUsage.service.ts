@@ -14,7 +14,6 @@ import {
   type AiCreditBalance,
 } from '../models/aiCredit.model.js';
 import { notifyAdminsWithTemplate } from './whatsapp.service.js';
-import { getMessages } from '../i18n/messages.js';
 import { getAiSettings } from './aiSettings.service.js';
 import { ceilToHour, floorToHour, getBilledCost, isBillingAvailable } from './anthropicBilling.service.js';
 
@@ -134,7 +133,7 @@ export async function recordAiUsage(params: {
 
       const alertArgs = [threshold, spendUsd.toFixed(2), budgetUsd.toFixed(2), monthKey] as const;
 
-      await createAlert('ai_budget_alert', null, getMessages('en').admin.aiBudgetAlert(...alertArgs));
+      await createAlert('ai_budget_alert', null, (m) => m.admin.aiBudgetAlert(...alertArgs));
       await notifyAdminsWithTemplate(
         ({ admin: m }) => ({
           templateName: 'admin_general_alert',

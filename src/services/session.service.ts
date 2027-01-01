@@ -117,6 +117,7 @@ export async function clearSearchLeftovers(phone: string): Promise<void> {
     deleteKey(`ai_last_offers:${phone}`),
     deleteKey(`ai_last_offers_at:${phone}`),
     deleteKey(`ai_last_oos:${phone}`),
+    deleteKey(`ai_last_shown:${phone}`),
   ]);
 }
 
@@ -167,6 +168,17 @@ export const getSharedLocation = (phone: string): Promise<SharedLocationPin | nu
  * Removes the shared location pin once its address has been saved.
  */
 export const clearSharedLocation = (phone: string): Promise<void> => deleteKey(`sharedLocation:${phone}`);
+
+/** Counts the location-pin requests sent for the address being collected. */
+export async function countPinRequest(phone: string): Promise<void> {
+  await setJSON(`pinRequests:${phone}`, (await getPinRequests(phone)) + 1);
+}
+
+/** How many times the location pin was asked for since the last saved address. */
+export const getPinRequests = async (phone: string): Promise<number> => (await getJSON<number>(`pinRequests:${phone}`)) ?? 0;
+
+/** Starts the count again once an address is saved. */
+export const clearPinRequests = (phone: string): Promise<void> => deleteKey(`pinRequests:${phone}`);
 
 // --- Alternatives for unavailable order lines -------------------------------
 

@@ -203,7 +203,8 @@ Table admin_alerts {
   id serial [pk]
   type text [not null, note: 'payment_proof | in_person_payment | order_status_request | supplier_inquiry | ai_budget_alert']
   order_number text [ref: > orders.number, note: 'NULL for supplier_inquiry (no order yet)']
-  message text [not null]
+  message text [not null, note: 'English text']
+  message_pt text [note: 'Portuguese text; NULL on old alerts']
   read_at timestamptz
   created_at timestamptz [default: `NOW()`]
 

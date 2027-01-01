@@ -235,7 +235,7 @@ async function processMessageFlow(
       await vehicleService.processVehicleDocument(phone, mediaId);
       return;
     }
-    const firstName = customer.name?.split(' ')[0] || 'Cliente';
+    const firstName = customer.name?.split(' ')[0] || messages.common.customerFallbackName;
     if (await paymentService.handlePaymentProofMedia(phone, mediaId, mediaType, firstName)) return;
     logger.info(`[MEDIA] Unrequested ${mediaType} from ${phone}: no vehicle photo or payment proof expected`);
     await sendReplyButtons(phone, messages.common.unexpectedFile(), messages.common.unexpectedFileButtons, ['add_vehicle']);
