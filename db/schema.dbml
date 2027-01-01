@@ -168,6 +168,7 @@ Table orders {
   items jsonb [note: 'multi-product "basket" orders only (2026-07-27) — NULL for legacy single-product orders. Array of {itemId, productId, productName, reference, supplierId, supplierName, quantity, unitPrice, serviceName, servicePrice, availabilityStatus}, one entry per product; product_id/unit_price/service_name/service_price above stay NULL when this is set']
   part_type text [note: 'OEM | Aftermarket | New | Second Hand — one choice per order, asked once before search, applies to every item']
   search_query text [note: 'Customer search phrase for a single-product order (multi-item: items[].searchQuery) — re-run for the alternatives search when admin marks the product unavailable']
+  vehicle_id int [ref: > vehicles.id, note: 'The vehicle a single-product order is for (multi-item: items[].vehicleId)']
   created_at timestamptz [default: `NOW()`]
   updated_at timestamptz [default: `NOW()`]
 
@@ -202,7 +203,8 @@ Table admin_alerts {
   id serial [pk]
   type text [not null, note: 'payment_proof | in_person_payment | order_status_request | supplier_inquiry | ai_budget_alert']
   order_number text [ref: > orders.number, note: 'NULL for supplier_inquiry (no order yet)']
-  message text [not null]
+  message text [not null, note: 'English text']
+  message_pt text [note: 'Portuguese text; NULL on old alerts']
   read_at timestamptz
   created_at timestamptz [default: `NOW()`]
 

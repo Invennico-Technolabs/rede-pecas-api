@@ -158,6 +158,15 @@ export async function setFlag(key: string, ttlSeconds: number = SESSION_TTL): Pr
 }
 
 /**
+ * Sets a presence-only flag under `key` that never expires: it stays until
+ * deleteKey, so the caller must clear it on every way out.
+ */
+export async function setPersistentFlag(key: string): Promise<void> {
+  memory.set(key, { value: '1', expiresAt: Infinity });
+  await withRedis('saving', key, (c) => c.set(key, '1'), () => undefined);
+}
+
+/**
  * Reports whether a flag (or any value) currently exists under `key`.
  */
 export async function hasKey(key: string): Promise<boolean> {

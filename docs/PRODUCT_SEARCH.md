@@ -27,13 +27,12 @@ flowchart TD
         F2{"2. In stock & active<br/>ps.quantity &gt; 0<br/>ps.active AND p.active"}
         F3{"3. Part type (soft)<br/>p.product_type = chosen<br/>OR p.product_type IS NULL"}
         F4{"4. Not excluded<br/>(alternative flows only)"}
-        F5{"5. Same subcategory<br/>(alternative fallback only)"}
         S["ORDER BY price ASC, supplier rating DESC<br/>LIMIT 50 candidates"]
-        F1 -->|yes| F2 -->|yes| F3 -->|yes| F4 -->|yes| F5 -->|yes| S
+        F1 -->|yes| F2 -->|yes| F3 -->|yes| F4 -->|yes| S
     end
 
     subgraph APP["Node — after the query"]
-        F6{"6. Vehicle compatibility<br/>ANY product_vehicles fit matches<br/>customer make + model + year"}
+        F6{"5. Vehicle compatibility<br/>ANY product_vehicles fit matches<br/>customer make + model + year"}
         T["Take top 3"]
         S --> F6 -->|yes| T
     end
@@ -63,7 +62,7 @@ A generated `tsvector` (English config, accents stripped) built from these colum
 
 So a customer can hit a product by its name, brand, supplier reference, OEM reference, or any synonym/keyword the catalog lists.
 
-### 1.2 The six criteria in detail
+### 1.2 The criteria in detail
 
 | # | Criterion | Rule | Why |
 |---|---|---|---|
@@ -71,8 +70,9 @@ So a customer can hit a product by its name, brand, supplier reference, OEM refe
 | 2 | **Stock** | `product_suppliers.quantity > 0`, offer and product both `active = true`. | Never offer what can't be sold. |
 | 3 | **Part type** | Customer's pick (OEM / Aftermarket / New / Second Hand) must equal `product_type` — **but `NULL` always passes**. | Soft filter so un-backfilled catalog rows never make search silently empty. |
 | 4 | **Exclusions** | `ps.id NOT IN excludeProductIds` | Only used when finding an alternative for a rejected item. |
-| 5 | **Subcategory** | `p.subcategory = X` | Only in the alternative fallback, which switches to **any-word** matching (`OR_TSQUERY`). |
-| 6 | **Vehicle fit** | Product passes if it has **no** fits, or **any** `product_vehicles` row matches on make, model and year (rules below). | A part is shown only if it fits the car being searched for. |
+| 5 | **Vehicle fit** | Product passes if it has **no** fits, or **any** `product_vehicles` row matches on make, model and year (rules below). | A part is shown only if it fits the car being searched for. |
+
+**Alternatives** (`searchAlternativeProducts`, for a part the admin marked unavailable) search the customer's phrase when it names the rejected product, then that product's plain catalog name (`alternativeSearchNames`: no reference, brand, make or OEM/Aftermarket words). Only offers that name the same part are kept, never front for rear or (L) for (R).
 
 **Vehicle fit rules** (`vehicleFieldMatches` / `vehicleYearMatches`):
 
@@ -160,7 +160,7 @@ flowchart TD
     Z3 --> K{How many phrases?}
     K -->|1| S1[searchAndRespond]
     K -->|2+| S2[startBasketSearch<br/>search each phrase in turn]
-    S1 --> Q[searchProductsInInventory<br/>criteria ① – ⑥]
+    S1 --> Q[searchProductsInInventory<br/>criteria ① – ⑤]
     S2 --> Q
     Q --> R{Any results?}
     R -->|yes| L[Save options to Redis<br/>send List Message, max 3 rows]
@@ -172,7 +172,7 @@ flowchart TD
     SV --> O[Create order → awaiting_stock_confirmation]
     O --> AD[Admin confirms stock via WhatsApp or panel]
     AD -->|available| P[Capture customer type, NIF, address<br/>→ order summary → proforma PDF]
-    AD -->|unavailable| ALT[searchAlternativeProducts<br/>own phrase first, then any-word in subcategory]
+    AD -->|unavailable| ALT[searchAlternativeProducts<br/>own phrase first, then the plain catalog name]
     ALT --> L
     P --> PM[Payment method → proof → admin approval]
     PM --> INV([Final invoice PDF sent — done])
@@ -218,4 +218,4 @@ sequenceDiagram
 - **All-words matching is strict.** Extra words in the phrase cut results — this is why the extracted phrase is searched, not the raw message ("I need … please" would fail every query).
 - **The 50-candidate cap is applied before the vehicle filter.** On a very large catalog, a common phrase could fill all 50 slots with cheap parts that don't fit the car, leaving fewer than 3 (or zero) compatible results even though fitting parts exist.
 - **`product_type IS NULL` and empty fits are wildcards.** Rows imported without these fields show up for every part type and every vehicle.
-- **The waitlist is vehicle-aware too.** `findZeroQuantityProductMatch` applies the same fit rule (criterion ⑥) to out-of-stock matches, so a customer is only offered the waitlist for a part that fits their car; if none fits, they get the supplier-inquiry offer instead.
+- **The waitlist is vehicle-aware too.** `findZeroQuantityProductMatch` applies the same fit rule (criterion ⑤) to out-of-stock matches, so a customer is only offered the waitlist for a part that fits their car; if none fits, they get the supplier-inquiry offer instead.

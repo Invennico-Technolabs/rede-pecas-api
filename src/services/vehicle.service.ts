@@ -2,17 +2,27 @@ import { logger } from '../config/logger.js';
 import { config } from '../config/config.js';
 import { capitalize } from '../utils/helpers.js';
 import {
+  VehicleSession,
+  getCustomerVehicles,
   getMostRecentVehicle,
   saveVehicleSession,
   getNhtsaVehicle,
   saveNhtsaVehicle
 } from '../models/vehicle.model.js';
+import { anyFitMatches, type Product } from '../models/product.model.js';
 import { downloadWhatsAppMedia } from './whatsapp.service.js';
 import { saveDocument } from './storage.service.js';
 import { sendReply, sendReplyButtons } from './reply.service.js';
 import { extractDataWithClaudeVision, VisionData } from './ai.service.js';
 import { resolveMessages } from './customer.service.js';
-import { savePendingVehicleConfirm } from './session.service.js';
+import {
+  savePendingVehicleConfirm,
+  expectVehiclePhoto,
+  clearVehiclePhotoExpected,
+  saveSelectedVehicleId,
+  getSelectedVehicleId,
+  clearSearchLeftovers
+} from './session.service.js';
 import {
   isPlausibleYear,
   isPlausibleEngineNumber,
@@ -135,12 +145,77 @@ function translateFuelType(fuelType: string | null): string | null {
 }
 
 /**
+ * Makes a saved vehicle the one the customer is buying for. Changing it drops
+ * the products found for the previous car, so they can't be shown or ordered.
+ */
+export async function selectVehicle(phone: string, vehicleId: number): Promise<void> {
+  if ((await getSelectedVehicleId(phone)) !== vehicleId) await clearSearchLeftovers(phone);
+  await saveSelectedVehicleId(phone, vehicleId);
+}
+
+/** Selects the vehicle that was just saved: a car added now is the one they want parts for. */
+export async function selectNewestVehicle(phone: string): Promise<void> {
+  const saved = await getMostRecentVehicle(phone);
+  if (saved) await selectVehicle(phone, saved.id);
+}
+
+/**
+ * The vehicle the customer is buying for: the chosen one, or their only one.
+ * Null when they have none, or several and none was chosen.
+ */
+export async function getSelectedVehicle(phone: string): Promise<VehicleSession | null> {
+  const [vehicles, selectedId] = await Promise.all([getCustomerVehicles(phone), getSelectedVehicleId(phone)]);
+  return vehicles.find((v) => v.id === selectedId) ?? (vehicles.length === 1 ? vehicles[0] : null);
+}
+
+/**
+ * The customer's vehicle an ordered product was for: the one saved on the
+ * order, else (older orders, deleted vehicle) the most recently updated one
+ * the product fits, else the most recent. Null when none is on file.
+ */
+export async function resolveOrderedVehicle(phone: string, product: Product | null, vehicleId?: number | null) {
+  const vehicles = await getCustomerVehicles(phone);
+  const ordered = vehicles.find((vehicle) => vehicle.id === vehicleId);
+  if (ordered) return ordered;
+  return vehicles.find((vehicle) => anyFitMatches(product?.vehicle_fits, vehicle)) ?? vehicles[0] ?? null;
+}
+
+/**
+ * The saved vehicles a make/model/year refers to. An exact model beats a
+ * partial one ("Hilux" over "Hilux Vigo"); a missing model or year matches any.
+ */
+export function matchSavedVehicles(vehicles: VehicleSession[], make: string, model: string, year: string): VehicleSession[] {
+  const norm = (s: string | null) => (s ?? '').trim().toLowerCase();
+  const overlaps = (a: string, b: string) => !a || !b || a.includes(b) || b.includes(a);
+  const found = vehicles.filter(
+    (v) => overlaps(norm(v.make), norm(make)) && overlaps(norm(v.model), norm(model)) && (!year || !v.year || norm(v.year) === norm(year))
+  );
+  const exact = found.filter((v) => norm(v.model) === norm(model));
+  return exact.length ? exact : found;
+}
+
+/** Button ids of the three ways to add a vehicle (also used in the agent's prompt). */
+export const VEHICLE_PHOTO_ID = 'vid_doc';
+export const VEHICLE_VIN_ID = 'vid_vin';
+export const VEHICLE_MANUAL_ID = 'vid_manual';
+
+/**
+ * The customer chose to add a vehicle by photo: asks for it, and from now on
+ * their next photo is read as a vehicle document.
+ */
+export async function askForVehiclePhoto(phone: string): Promise<void> {
+  await expectVehiclePhoto(phone);
+  const messages = await resolveMessages(phone);
+  await sendReply(phone, messages.document.askPhotoPrompt());
+}
+
+/**
  * Sends a document-processing failure message along with retry/manual
- * buttons and marks that choice as shown.
+ * buttons. "Try again" is the photo option again, so it re-arms the wait.
  */
 async function sendRetryOrManualPrompt(phone: string, body: string): Promise<void> {
   const messages = await resolveMessages(phone);
-  await sendReplyButtons(phone, body, messages.document.retryButtons);
+  await sendReplyButtons(phone, body, messages.document.retryButtons, [VEHICLE_PHOTO_ID, VEHICLE_MANUAL_ID]);
 }
 
 /**
@@ -173,6 +248,9 @@ export async function processVehicleDocument(phone: string, mediaId: string): Pr
   }
 
   if (!extracted) {
+    // Not a vehicle document (maybe a payment proof): stop waiting for one, so
+    // their next file isn't read as a vehicle unless they tap "Try again".
+    await clearVehiclePhotoExpected(phone);
     await sendRetryOrManualPrompt(phone, messages.document.notRecognized());
     return;
   }
@@ -248,6 +326,8 @@ export async function processVehicleDocument(phone: string, mediaId: string): Pr
     engine_number: engineNumber,
     license_plate: licensePlate,
   });
+  await clearVehiclePhotoExpected(phone);
+  await selectNewestVehicle(phone);
 
   if (nhtsaConfirmed && chassisChecksumValid === false) {
     // Same non-blocking treatment as the VIN-entry path — NHTSA already

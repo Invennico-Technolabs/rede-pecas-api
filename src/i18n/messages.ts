@@ -12,6 +12,10 @@ export interface Messages {
     agentUnavailable: () => string;
     // Sent when one AI call failed: the next message may well work.
     agentTryAgain: () => string;
+    unexpectedFile: () => string;
+    unexpectedFileButtons: [string];
+    /** Used in greetings when the customer's name isn't known. */
+    customerFallbackName: string;
   };
   onboarding: {
     welcome: () => string;
@@ -118,6 +122,9 @@ export interface Messages {
     askMethodBody: (orderNumber: string, amount: string) => string;
     askMethodButtons: [string, string, string];
     proofReceivedCustomer: (customerName: string) => string;
+    extraProofReceived: (orderNumber: string) => string;
+    extraFileNotProof: (orderNumber: string) => string;
+    chooseMethodBeforeProof: (orderNumber: string) => string;
     proofInvalid: () => string;
     supplierDeliveryNotice: (productName: string, reference: string, quantity: number, orderNumber: string) => string;
   };
@@ -236,6 +243,10 @@ export interface Messages {
     ) => string;
     inactiveCustomerAttempt: (name: string, phone: string) => string;
     agentUnavailable: (name: string, phone: string, reason: AgentUnavailableReason) => string;
+    /** One-line texts for the panel's notification bell. */
+    paymentProofAlert: (orderNumber: string, methodName: string, amount: string, customerPhone: string) => string;
+    inPersonPaymentAlert: (orderNumber: string, methodName: string, amount: string, customerPhone: string) => string;
+    supplierInquiryAlert: (customerPhone: string, query: string) => string;
     supplierInquiry: (name: string, phone: string, vehicle: string, query: string, details: string) => string;
     aiBudgetAlert: (threshold: number, spend: string, budget: string, month: string) => string;
     /** Titles and one-line details that fill the `admin_general_alert` template. */
@@ -281,6 +292,11 @@ const pt: Messages = {
       `🙏 Obrigado pela tua mensagem! O nosso assistente automático não está disponível neste momento, mas a nossa equipa já foi avisada e vai responder-te aqui em breve.`,
     agentTryAgain: () =>
       `🙏 Desculpa, não consegui processar a tua mensagem. Podes enviá-la de novo daqui a um momento?`,
+    unexpectedFile: () =>
+      `📎 Recebemos o teu ficheiro, mas não estávamos à espera de nenhum.\n\n` +
+      `Diz-nos por mensagem em que podemos ajudar. Se queres adicionar um veículo, toca no botão abaixo 👇`,
+    unexpectedFileButtons: ['Adicionar veículo'],
+    customerFallbackName: 'Cliente',
   },
   /**
    * Customer profile registration flow — welcome/greeting, name/NIF/address
@@ -438,7 +454,8 @@ const pt: Messages = {
     alternativeCheckingStock: (productName) =>
       `✅ Escolheste *${productName}*.\n\nVou só confirmar a disponibilidade com o fornecedor — já volto! ⏳`,
     noAlternativesFound: (productName) =>
-      `Desculpa, não encontrei nenhuma alternativa para *${productName}* no momento — vou deixá-lo de fora do teu pedido.`,
+      `Desculpa, não encontrei nenhuma alternativa para *${productName}* no momento. 😔\n\n` +
+      `Queres entrar na lista de espera? Avisamos-te assim que estiver disponível.`,
     searchListBody: (count, part, name) =>
       `Boas notícias, ${name}! 🙌 Encontrei ${count} opção(ões) de *${part}*. Escolhe uma abaixo 👇`,
     searchListButton: () => 'Ver opções',
@@ -540,6 +557,16 @@ const pt: Messages = {
       `Vamos verificar o teu pagamento e emitir a factura oficial em breve.\n\n` +
       `Isto costuma demorar menos de 30 minutos em horário de expediente (Seg–Sáb, 8h–18h).\n` +
       `Avisamos assim que estiver pronto! ⏳`,
+    extraProofReceived: (orderNumber) =>
+      `✅ Recebemos este comprovativo para o pedido *${orderNumber}*.\n\n` +
+      `A nossa equipa vai verificá-lo e avisamos-te assim que o pagamento estiver confirmado. ⏳`,
+    extraFileNotProof: (orderNumber) =>
+      `⚠️ Não conseguimos confirmar este ficheiro como comprovativo de pagamento do pedido *${orderNumber}*.\n\n` +
+      `Se é um comprovativo, envia-o novamente — foto ou PDF, com o valor, a data e a referência bem visíveis. 📸\n\n` +
+      `Se querias adicionar um veículo, escreve *"adicionar veículo"* e escolhe a opção da foto.`,
+    chooseMethodBeforeProof: (orderNumber) =>
+      `Recebemos o teu comprovativo, mas ainda falta escolheres o método de pagamento do pedido *${orderNumber}*.\n\n` +
+      `Escolhe como pagaste 👇 e depois envia o comprovativo novamente.`,
     proofInvalid: () =>
       `⚠️ Não conseguimos confirmar este comprovativo de pagamento.\n\n` +
       `Por favor faz upload de um comprovativo de pagamento válido novamente — foto ou PDF, ` +
@@ -656,7 +683,7 @@ const pt: Messages = {
       `${customerName} está à espera há 5 minutos pela confirmação de stock de:\n\n` +
       `${productName} · ${orderNumber}\n\n` +
       `Por favor confirma ou recusa o mais rápido possível na plataforma admin da Rede Peças.`,
-    confirmedAck: (orderNumber) => `✅ Confirmado! Factura proforma enviada ao cliente do pedido *${orderNumber}*.`,
+    confirmedAck: (orderNumber) => `✅ Stock confirmado para o pedido *${orderNumber}*. O cliente responde primeiro às perguntas sobre instalação e entrega; depois recebe a proforma e as opções de pagamento.`,
     unavailableAck: (orderNumber) => `⚠️ Pedido *${orderNumber}* marcado como indisponível. Cliente foi notificado.`,
     itemRecordedWaitingOnOthers: (orderNumber) =>
       `✅ Registado para o pedido *${orderNumber}*. Ainda a aguardar a tua confirmação sobre os outros artigos deste pedido — nada foi enviado ao cliente ainda.`,
@@ -704,6 +731,11 @@ const pt: Messages = {
       `🤖 *ASSISTENTE IA INDISPONÍVEL*\n\n` +
       `O cliente *${name}* (${phone}) enviou uma mensagem, mas o assistente IA não conseguiu responder (${AGENT_UNAVAILABLE_REASONS.pt[reason]}).\n\n` +
       `Por favor responda ao cliente directamente no WhatsApp.`,
+    paymentProofAlert: (orderNumber, methodName, amount, customerPhone) =>
+      `Comprovativo de pagamento recebido para o pedido ${orderNumber} (${methodName}, ${amount}) — cliente ${customerPhone}.`,
+    inPersonPaymentAlert: (orderNumber, methodName, amount, customerPhone) =>
+      `Pagamento presencial solicitado para o pedido ${orderNumber} (${methodName}, ${amount}) — cliente ${customerPhone}.`,
+    supplierInquiryAlert: (customerPhone, query) => `Pedido a fornecedores de ${customerPhone}: ${query}`,
     supplierInquiry: (name, phone, vehicle, query, details) =>
       `🔍 *PEDIDO A FORNECEDORES*\n\n` +
       `Cliente: ${name} (${phone})\n` +
@@ -741,6 +773,11 @@ const en: Messages = {
       `🙏 Thanks for your message! Our automatic assistant isn't available right now, but our team has been notified and will reply to you here shortly.`,
     agentTryAgain: () =>
       `🙏 Sorry, I couldn't process your message. Could you send it again in a moment?`,
+    unexpectedFile: () =>
+      `📎 We received your file, but we weren't expecting one.\n\n` +
+      `Tell us in a message how we can help. If you want to add a vehicle, tap the button below 👇`,
+    unexpectedFileButtons: ['Add vehicle'],
+    customerFallbackName: 'Customer',
   },
   /**
    * Customer profile registration flow — welcome/greeting, name/NIF/address
@@ -899,7 +936,8 @@ const en: Messages = {
     alternativeCheckingStock: (productName) =>
       `✅ You picked *${productName}*.\n\nLet me just confirm it's available with the supplier — I'll be right back! ⏳`,
     noAlternativesFound: (productName) =>
-      `Sorry, I couldn't find any alternatives for *${productName}* right now — I'll leave it out of your order.`,
+      `Sorry, I couldn't find any alternatives for *${productName}* right now. 😔\n\n` +
+      `Would you like to join the waitlist? We'll message you as soon as it's available.`,
     searchListBody: (count, part, name) =>
       `Good news, ${name}! 🙌 I found ${count} option(s) for *${part}*. Which one works best for you? 👇`,
     searchListButton: () => 'View options',
@@ -1001,6 +1039,16 @@ const en: Messages = {
       `We'll verify your payment and issue the official invoice shortly.\n\n` +
       `This usually takes under 30 minutes during business hours (Mon–Sat, 8h–18h).\n` +
       `We'll message you as soon as it's done! ⏳`,
+    extraProofReceived: (orderNumber) =>
+      `✅ We received this payment proof for order *${orderNumber}*.\n\n` +
+      `Our team will check it and we'll message you as soon as the payment is confirmed. ⏳`,
+    extraFileNotProof: (orderNumber) =>
+      `⚠️ We couldn't confirm this file as a payment proof for order *${orderNumber}*.\n\n` +
+      `If it is a payment proof, please send it again — photo or PDF, with the amount, date and reference clearly visible. 📸\n\n` +
+      `If you wanted to add a vehicle, type *"add vehicle"* and choose the photo option.`,
+    chooseMethodBeforeProof: (orderNumber) =>
+      `We received your payment proof, but you still need to choose the payment method for order *${orderNumber}*.\n\n` +
+      `Choose how you paid 👇 and then send the proof again.`,
     proofInvalid: () =>
       `⚠️ We weren't able to confirm this payment proof.\n\n` +
       `Please upload a valid payment proof again — photo or PDF, making sure it clearly shows ` +
@@ -1117,7 +1165,7 @@ const en: Messages = {
       `${customerName} has been waiting 5 minutes for stock confirmation on:\n\n` +
       `${productName} · ${orderNumber}\n\n` +
       `Please confirm or decline ASAP on the Rede Peças admin platform.`,
-    confirmedAck: (orderNumber) => `✅ Confirmed! Proforma sent to the customer for order *${orderNumber}*.`,
+    confirmedAck: (orderNumber) => `✅ Stock confirmed for order *${orderNumber}*. The customer first answers the installation and delivery questions, then gets the proforma and payment options.`,
     unavailableAck: (orderNumber) => `⚠️ Order *${orderNumber}* marked unavailable. Customer has been notified.`,
     itemRecordedWaitingOnOthers: (orderNumber) =>
       `✅ Recorded for order *${orderNumber}*. Still waiting on your call on the other item(s) in this order — nothing has been sent to the customer yet.`,
@@ -1166,6 +1214,11 @@ const en: Messages = {
       `🤖 *AI ASSISTANT UNAVAILABLE*\n\n` +
       `Customer *${name}* (${phone}) sent a message, but the AI assistant couldn't answer (${AGENT_UNAVAILABLE_REASONS.en[reason]}).\n\n` +
       `Please reply to the customer directly on WhatsApp.`,
+    paymentProofAlert: (orderNumber, methodName, amount, customerPhone) =>
+      `Payment proof received for order ${orderNumber} (${methodName}, ${amount}) — customer ${customerPhone}.`,
+    inPersonPaymentAlert: (orderNumber, methodName, amount, customerPhone) =>
+      `In-person payment requested for order ${orderNumber} (${methodName}, ${amount}) — customer ${customerPhone}.`,
+    supplierInquiryAlert: (customerPhone, query) => `Supplier inquiry from ${customerPhone}: ${query}`,
     supplierInquiry: (name, phone, vehicle, query, details) =>
       `🔍 *SUPPLIER INQUIRY*\n\n` +
       `Customer: ${name} (${phone})\n` +

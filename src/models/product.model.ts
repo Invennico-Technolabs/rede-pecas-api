@@ -57,19 +57,11 @@ export interface Product {
   vehicle_fits?: VehicleFit[];
 }
 
-// Matches a product containing ANY of the query's lexemes — only safe when
-// paired with another narrowing filter (the alternative-search flows pass a
-// subcategory), since a single common word like "engine" or "front" is
-// otherwise enough to surface a completely unrelated part.
-const OR_TSQUERY = `to_tsquery('english', array_to_string(tsvector_to_array(to_tsvector('english', unaccent($1))), ' | '))`;
-
 // Matches a product containing ALL of the query's lexemes — the default for
 // a customer's own search phrase, so "engine oil" can't match a timing belt
 // just because its keywords mention "engine". plainto_tsquery also ignores
 // tsquery operator characters, so references like "W712/75" are safe here.
 const AND_TSQUERY = `plainto_tsquery('english', unaccent($1))`;
-
-export type SearchMatchMode = 'all' | 'any';
 
 const PRODUCT_IMAGE_COLUMNS = imageSelectColumns('p.images', 'products');
 
@@ -185,6 +177,97 @@ function preferExactPartMatches<T extends { name?: string; search_synonyms?: str
   return exact.length ? exact : rows;
 }
 
+// Words describing the part type the customer wants, not the part itself.
+const PART_TYPE_WORDS = /\b(oem|original|genuine|aftermarket|second[\s-]*hand|used|new)\b/gi;
+
+/**
+ * A part's plain name: the text without the product's reference, brand, car
+ * makes and part-type words ("Front Brake Pads Toyota 04465-0K240" →
+ * "Front Brake Pads", "OEM front brake pads" → "front brake pads").
+ */
+function plainPartName(text: string, product: Partial<Product>): string {
+  const makes = (product.vehicle_fits ?? []).flatMap((fit) => (fit.make ?? '').split('/'));
+  const noise = [product.reference, product.brand, ...makes].map((s) => s?.trim()).filter((s): s is string => !!s);
+  // Longest first, so "Land Rover" goes before a shorter make inside it.
+  noise.sort((a, b) => b.length - a.length);
+  let name = text;
+  for (const word of noise) {
+    const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    name = name.replace(new RegExp(`(^|[\\s/])${escaped}(?=$|[\\s/])`, 'gi'), '$1');
+  }
+  return name
+    .replace(PART_TYPE_WORDS, ' ')
+    .replace(/(^|\s)\/+(?=\s|$)/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * What to search to find a substitute for a product, best first: the
+ * customer's own phrase when it really names this product (it can be in
+ * Portuguese, or belong to another part of the order), then the product's
+ * plain catalog name.
+ */
+export function alternativeSearchNames(product: Partial<Product> & { name: string }, customerPhrase: string | null): string[] {
+  const phrase = customerPhrase ? plainPartName(customerPhrase, product) : '';
+  const names = namesSearchedPart({ name: product.name, search_synonyms: product.synonyms }, phrase) ? [phrase] : [];
+  const catalogName = plainPartName(product.name, product);
+  if (catalogName && normalizePhrase(catalogName) !== normalizePhrase(phrase)) names.push(catalogName);
+  return names;
+}
+
+/** 'front', 'rear' or null when the text says neither (or both). */
+function partEnd(text: string | null | undefined): 'front' | 'rear' | null {
+  const front = /\bfront\b|\bdiant|\bfrente\b/i.test(text ?? '');
+  const rear = /\brear\b|\btras\b|\btraseir/i.test(text ?? '');
+  return front === rear ? null : front ? 'front' : 'rear';
+}
+
+/** 'l' or 'r' for a part named "(L)"/"(R)", else null. */
+function partSide(text: string): string | null {
+  return text.match(/\((l|r)\)/i)?.[1].toLowerCase() ?? null;
+}
+
+/** The product admin marked unavailable, for which a substitute is searched. */
+export interface RejectedProduct {
+  name: string;
+  synonyms?: string | null;
+  subcategory?: string | null;
+  customerPhrase?: string | null;
+}
+
+/**
+ * True when a row can replace the rejected product: it names the same part. A
+ * match through the synonyms alone also needs the same subcategory, because
+ * some catalog synonyms are wrong (a brake band tagged "fuel filter").
+ */
+function isSamePart(
+  row: { name: string; search_synonyms?: string | null; subcategory?: string | null },
+  part: string,
+  rejected: RejectedProduct
+): boolean {
+  if (!samePosition(row, rejected)) return false;
+  if (namesSearchedPart({ name: row.name }, part)) return true;
+  return namesSearchedPart(row, part) && (!rejected.subcategory || row.subcategory === rejected.subcategory);
+}
+
+/**
+ * False when one part is front and the other rear, or one left and the other
+ * right. The name wins over the customer's words, then the synonyms; unknown
+ * never excludes.
+ */
+function samePosition(
+  row: { name: string; search_synonyms?: string | null },
+  product: RejectedProduct
+): boolean {
+  const ends = [
+    partEnd(row.name) ?? partEnd(row.search_synonyms),
+    partEnd(product.name) ?? partEnd(product.customerPhrase) ?? partEnd(product.synonyms),
+  ];
+  const sides = [partSide(row.name), partSide(product.name)];
+  return [ends, sides].every(([a, b]) => !a || !b || a === b);
+}
+
 export interface SearchVehicle {
   make: string;
   model: string;
@@ -205,7 +288,7 @@ export interface VehicleFit {
  * customer's vehicle (make/model/year) — a product now has zero or more
  * fits (product_vehicles rows), so it's compatible if *any* one of them is.
  */
-function anyFitMatches(fits: VehicleFit[] | null, vehicle: SearchVehicle): boolean {
+export function anyFitMatches(fits: VehicleFit[] | null | undefined, vehicle: SearchVehicle): boolean {
   if (!fits || fits.length === 0) return true;
   return fits.some(
     (fit) =>
@@ -225,36 +308,22 @@ export async function searchProductsInInventory({
   part,
   vehicle,
   excludeProductIds,
-  subcategory,
   productType,
-  matchMode = 'all',
-  exactOnly = false,
+  alternativeTo,
 }: {
   part: string;
   vehicle?: SearchVehicle | null;
   excludeProductIds?: number[];
-  // Constrains results to the same catalog subcategory (e.g. 'Brakes') as
-  // a known-good reference item — used by the "find an alternative for this
-  // rejected/out-of-stock item" flows, where searching on the rejected
-  // product's full display name alone (e.g. "Front Brake Pads Aftermarket
-  // ESD7052") under matchMode 'any' can match on just one common word like
-  // "front" and surface a completely unrelated part.
-  subcategory?: string | null;
-  // 'all' (default): every query word must match — a customer's own search
-  // phrase. 'any': at least one word must match — only for the alternative
-  // flows above, where the query is a full product display name (brand +
-  // reference included) that no *other* product would match on every word.
-  matchMode?: SearchMatchMode;
   // The customer's order-wide part-type choice (OEM/Aftermarket/New/Second
   // Hand — see the part-type selection step). Soft filter: a row with
   // product_type IS NULL (every pre-existing catalog row, until re-imported
   // with the new CSV column) still matches regardless of the customer's
   // choice, so search never silently goes empty for un-backfilled catalog data.
   productType?: string | null;
-  // Keep only rows that name the searched part (no fallback to looser
-  // matches). Used for alternatives, which must be the same part the
-  // customer asked for: an "air filter" never gets a cabin or oil filter.
-  exactOnly?: boolean;
+  // Search for a substitute for this product: only rows that name the searched
+  // part (no fallback to looser matches, so an "air filter" never gets a cabin
+  // or oil filter) and go on the same end and side of the car.
+  alternativeTo?: RejectedProduct | null;
 }): Promise<Product[]> {
   const { rows } = await db.query(
     `
@@ -266,6 +335,7 @@ export async function searchProductsInInventory({
       ps.price,
       ps.quantity,
       ps.delivery_time,
+      p.subcategory,
       p.service_category,
       p.product_type,
       ${PRODUCT_IMAGE_COLUMNS},
@@ -282,12 +352,11 @@ export async function searchProductsInInventory({
       ps.quantity > 0
       AND ps.active = true
       AND p.active = true
-      AND p.search_vector @@ ${matchMode === 'any' ? OR_TSQUERY : AND_TSQUERY}
+      AND p.search_vector @@ ${AND_TSQUERY}
       AND ($2::int[] IS NULL OR NOT (ps.id = ANY($2::int[])))
-      AND ($3::text IS NULL OR p.subcategory = $3)
-      AND ($4::text IS NULL OR p.product_type IS NULL OR p.product_type = $4)
+      AND ($3::text IS NULL OR p.product_type IS NULL OR p.product_type = $3)
     ORDER BY
-      ${makeFitRank('$5')},
+      ${makeFitRank('$4')},
       -- The searched phrase in the product NAME beats a synonym-only match:
       -- "air filter" must list Air Filter before "Filter of Cabin" (whose
       -- synonyms say "cabin air filter").
@@ -296,22 +365,18 @@ export async function searchProductsInInventory({
       s.rating DESC
     LIMIT ${SEARCH_CANDIDATE_LIMIT}
     `,
-    [part, excludeProductIds?.length ? excludeProductIds : null, subcategory ?? null, productType ?? null, vehicle?.make ?? null]
+    [part, excludeProductIds?.length ? excludeProductIds : null, productType ?? null, vehicle?.make ?? null]
   );
 
   const fitting = vehicle
     ? rows.filter((p: any) => anyFitMatches(p.vehicle_fits, vehicle))
     : rows;
-  // The alternative flows ('any') search on a full product name, where an
-  // exact-phrase match is not expected; only a customer's phrase is narrowed.
-  const compatible = exactOnly
-    ? fitting.filter((row: any) => namesSearchedPart(row, part))
-    : matchMode === 'all'
-      ? preferExactPartMatches(fitting, part)
-      : fitting;
+  const compatible = alternativeTo
+    ? fitting.filter((row: any) => isSamePart(row, part, alternativeTo))
+    : preferExactPartMatches(fitting, part);
 
   const results = compatible.slice(0, 3).map(({ vehicle_fits, search_synonyms: _synonyms, ...p }: any) => p as Product);
-  logger.debug(`[PRODUCT SEARCH] query="${part}" match=${matchMode} vehicle=${vehicle ? `${vehicle.make} ${vehicle.model} ${vehicle.year}` : 'none'} candidates=${rows.length} compatible=${compatible.length} returned=${results.length}`);
+  logger.debug(`[PRODUCT SEARCH] query="${part}" alternative=${!!alternativeTo} vehicle=${vehicle ? `${vehicle.make} ${vehicle.model} ${vehicle.year}` : 'none'} candidates=${rows.length} compatible=${compatible.length} returned=${results.length}`);
   return results;
 }
 

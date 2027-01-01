@@ -731,6 +731,19 @@ CREATE TABLE IF NOT EXISTS admin_alerts (
   created_at    TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- `message` is the English text, `message_pt` the Portuguese one (NULL on old alerts).
+ALTER TABLE admin_alerts ADD COLUMN IF NOT EXISTS message_pt TEXT;
+-- Payment alerts used to be saved in Portuguese only: keep that text as the
+-- Portuguese one and translate it. A no-op once every row has been migrated.
+UPDATE admin_alerts
+SET message_pt = message,
+    message = regexp_replace(regexp_replace(regexp_replace(message,
+      '^Comprovativo de pagamento recebido para o pedido', 'Payment proof received for order'),
+      '^Pagamento presencial solicitado para o pedido', 'In-person payment requested for order'),
+      '— cliente ', '— customer ')
+WHERE message_pt IS NULL
+  AND message ~ '^(Comprovativo de pagamento recebido|Pagamento presencial solicitado) para o pedido';
+
 CREATE INDEX IF NOT EXISTS idx_admin_alerts_read ON admin_alerts (read_at);
 CREATE INDEX IF NOT EXISTS idx_admin_alerts_created ON admin_alerts (created_at);
 
@@ -904,6 +917,9 @@ BEGIN
     ALTER TABLE vehicles ADD PRIMARY KEY (id);
   END IF;
 END $$;
+
+-- The customer's vehicle a single-product order is for (multi-item: items[].vehicleId).
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS vehicle_id INT REFERENCES vehicles(id) ON DELETE SET NULL;
 
 -- Customer registration and vehicle ID are now independent state machines (see
 -- CLAUDE.md "The message pipeline") — 'awaiting_vehicle_id' no longer exists as a

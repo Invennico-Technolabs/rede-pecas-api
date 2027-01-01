@@ -2,8 +2,9 @@ import { logger } from '../config/logger.js';
 import { getOrderRaw, setOrderItemService, updateOrderStatus, OrderItemEntry } from '../models/order.model.js';
 import { getProductByIdAnyStatus } from '../models/product.model.js';
 import { getMatchingServicesByCategory, Service } from '../models/service.model.js';
-import { getCustomerVehicles, VehicleSession } from '../models/vehicle.model.js';
+import type { VehicleSession } from '../models/vehicle.model.js';
 import { resolveMessages } from './customer.service.js';
+import { resolveOrderedVehicle } from './vehicle.service.js';
 import { sendReply, sendReplyButtons, sendReplyList } from './reply.service.js';
 import { startOrderProfileCapture } from './orderProfile.service.js';
 import {
@@ -68,10 +69,12 @@ async function buildQueueEntry(
   itemId: number | null,
   offerId: number,
   productName: string,
-  vehicle: VehicleSession | null
+  phone: string,
+  vehicleId: number | null
 ): Promise<QueueEntry | null> {
   const product = await getProductByIdAnyStatus(offerId);
   if (!product?.service_category) return null;
+  const vehicle = await resolveOrderedVehicle(phone, product, vehicleId);
   const matched = await getMatchingServicesByCategory(product.service_category);
   // A single-product order row has no product name of its own.
   const name = productName || product.name;
@@ -95,16 +98,15 @@ export async function startServiceOffers(phone: string, orderNumber: string): Pr
   if (!order) return;
   await updateOrderStatus(orderNumber, 'awaiting_customer_details');
 
-  const vehicle = (await getCustomerVehicles(phone))[0] ?? null;
   const queue: QueueEntry[] = [];
   if (order.items) {
     const available = (order.items as OrderItemEntry[]).filter((i) => i.availabilityStatus === 'available');
     for (const item of available) {
-      const entry = await buildQueueEntry(item.itemId, item.productId, item.productName, vehicle);
+      const entry = await buildQueueEntry(item.itemId, item.productId, item.productName, phone, item.vehicleId ?? null);
       if (entry) queue.push(entry);
     }
   } else if (order.product_id) {
-    const entry = await buildQueueEntry(null, order.product_id, '', vehicle);
+    const entry = await buildQueueEntry(null, order.product_id, '', phone, order.vehicle_id ?? null);
     if (entry) queue.push(entry);
   }
 

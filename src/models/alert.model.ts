@@ -1,10 +1,12 @@
 import { db } from '../config/db.js';
+import { getMessages, type Messages } from '../i18n/messages.js';
 
 export interface AdminAlert {
   id: number;
   type: string;
   order_number: string | null;
-  message: string;
+  message: string; // English
+  message_pt: string | null; // Portuguese; null on alerts from before it was stored
   read_at: Date | null;
   created_at: Date;
 }
@@ -13,12 +15,13 @@ export interface AdminAlert {
  * Inserts a new row into `admin_alerts` for the in-panel notification feed —
  * called on payment-proof-received, in-person-payment-requested, order-status
  * and supplier-inquiry events. `orderNumber` is null for alerts not tied to
- * an order (a supplier inquiry happens before any order exists).
+ * an order (a supplier inquiry happens before any order exists). `build` runs
+ * once per language, so the panel can show the alert in the admin's own.
  */
-export async function createAlert(type: string, orderNumber: string | null, message: string): Promise<void> {
+export async function createAlert(type: string, orderNumber: string | null, build: (m: Messages, locale: 'pt' | 'en') => string): Promise<void> {
   await db.query(
-    `INSERT INTO admin_alerts (type, order_number, message) VALUES ($1, $2, $3)`,
-    [type, orderNumber, message]
+    `INSERT INTO admin_alerts (type, order_number, message, message_pt) VALUES ($1, $2, $3, $4)`,
+    [type, orderNumber, build(getMessages('en'), 'en'), build(getMessages('pt'), 'pt')]
   );
 }
 

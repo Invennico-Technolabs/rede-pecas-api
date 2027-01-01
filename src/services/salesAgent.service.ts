@@ -3,9 +3,10 @@ import { config } from '../config/config.js';
 import { logger } from '../config/logger.js';
 import { db } from '../config/db.js';
 import { getCustomerByPhone, updateCustomer } from '../models/customer.model.js';
-import { deleteVehicle, getCustomerVehicles, saveVehicleSession, updateVehicleDetails } from '../models/vehicle.model.js';
+import { deleteVehicle, getCustomerVehicles, saveVehicleSession, updateVehicleDetails, type VehicleSession } from '../models/vehicle.model.js';
 import { addToWaitlist } from '../models/waitlist.model.js';
 import {
+  anyFitMatches,
   findZeroQuantityProductMatch,
   getProductById,
   searchProductsInInventory,
@@ -49,12 +50,13 @@ import { isAiBudgetAvailable, recordAiUsage } from './aiUsage.service.js';
 import { deleteKey, getJSON, SESSION_TTL, setJSON } from './cache.service.js';
 import { thinkingOff } from '../utils/claude.js';
 import { getAiSettings } from './aiSettings.service.js';
+import { getMessages } from '../i18n/messages.js';
 
 interface PendingBasket {
   part_type: string | null;
-  vehicle: { make: string; model: string | null; year: string } | null;
+  vehicle: { id?: number; make: string; model: string | null; year: string } | null;
   remaining_parts: string[];
-  selected_items: Array<{ part: string; offer_id: number; name: string }>;
+  selected_items: Array<{ part: string; offer_id: number; name: string; vehicle_id?: number | null }>;
   skipped_parts: string[];
 }
 
@@ -108,7 +110,9 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
    - If the customer has no confirmed vehicle on file (or asks to add another):
      * If they already gave a 17-char VIN or make/model/year in their message (e.g. "water pump for 2018 Land Cruiser"), immediately call identify_vehicle_by_vin or save_vehicle_manual (checking for inconsistencies or implausible years and asking to confirm if conflicting), then continue straight to Part Type.
      * Otherwise, send reply_buttons with 3 options: VIN (id: vid_vin), Photo of Livrete (id: vid_doc), Manual entry (id: vid_manual).
-   - If the customer has 2+ vehicles and hasn't specified which one, ask using reply_list.
+     * A document photo is ONLY read after the customer taps vid_doc (the system then asks for the photo itself). If they say they want to send a photo of their vehicle document, or you want one, NEVER just ask for it in text — send these same reply_buttons with the exact ids.
+   - If the customer has 2+ vehicles and hasn't specified which one, ask using reply_list, one row per vehicle with id "select_vehicle_<vehicle id>".
+   - selected_vehicle in LIVE_STATE_SNAPSHOT is the car every search uses. When the customer switches to another saved car, search the part again for that car right away; never show or order products found for the previous car.
    - If the customer says a saved vehicle is wrong or has changed ("it's a 2016, not 2015", "wrong model", "I sold the Corolla"), call edit_vehicle on that vehicle_id (update or remove) — never save_vehicle_manual, which would add a second car.
 4. Part Type & Catalog Search:
    - SMART EXTRACTION: If the customer already sent their name, vehicle, part type, and/or part(s) in one sentence, save all provided data immediately and skip straight to the next missing step.
@@ -125,14 +129,14 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
    - When the customer taps a product button/list row you receive "[SELECTED_OFFER_ID: <id>] <name>". If a basket is active, the system has ALREADY recorded that pick and adds a [SYSTEM NOTE] with the result: do NOT call basket_select_item for it — follow the note (continue with nextPart, or call create_order when readyToOrder is true). Without a basket, it is a single-product pick: call create_order.
    - If the customer names a part to drop ("skip the air filter", "only these 2"), call basket_skip_item for each part to drop, then create_order once readyToOrder is true.
    - Inside a basket, join_waitlist and submit_supplier_inquiry remove that part from the basket by themselves (their result shows the updated basket).
-   - ALWAYS pass vehicle_make, vehicle_model and vehicle_year to search_catalog for the vehicle the part is for (one from LIVE_STATE_SNAPSHOT vehicles, or the one just saved), so only parts that fit it are shown. If the customer has several vehicles and it is unclear which, ask first. If save_vehicle_manual failed, do NOT search: resolve the vehicle first. Only universal items (engine oil, grease, tools) may be searched without a vehicle.
+   - ALWAYS pass vehicle_make, vehicle_model and vehicle_year to search_catalog for the vehicle the part is for (one from LIVE_STATE_SNAPSHOT vehicles, or the one just saved; selected_vehicle unless the customer named another), so only parts that fit it are shown. If the customer has several vehicles and it is unclear which, ask first. If save_vehicle_manual failed, do NOT search: resolve the vehicle first. With no vehicle on file, only universal items (engine oil, grease, tools) may be searched.
    - Presenting search results:
      * Every product button/row id MUST be "select_offer_<offer_id>" (e.g. select_offer_577) — any other id breaks the selection.
      * ALWAYS use the actual *product name* (name) as the row/button title — NEVER "Select", "Order", or the supplier name.
      * Images are attached by the system from our catalogue: pass the image_url exactly as search_catalog returned it, NEVER a placeholder or invented URL.
      * If 2+ results have a non-empty image_url, use reply_carousel (which automatically falls back to reply_list using the card's title field = product name).
      * If 1 result has a non-empty image_url for the current requested product, use reply_buttons with header_image_url and button title = short product name or "Order".
-     * Products with photo_count > 1 get a "📷 Mais fotos" button on their card/image header automatically (do NOT add it yourself). On "[tap_id: more_photos_<id>]" the system has already sent the photos (see its [SYSTEM NOTE]): just ask ONCE with reply_buttons whether they want it (id select_offer_<id>). When the customer types a request to see more photos of a product, call send_product_photos with that offer_id, then ask the same way. Never describe photos you have not sent.
+     * Products with photo_count > 1 get a "📷 Mais fotos" button on their card/image header automatically (do NOT add it yourself). On "[tap_id: more_photos_<id>]" the system has already sent the photos (see its [SYSTEM NOTE]): just ask ONCE with reply_buttons whether they want it (id select_offer_<id>). When the customer types a request for (more) photos, take the offer_id from last_shown_products in LIVE_STATE_SNAPSHOT: one product there → call send_product_photos for it right away, then ask the same way; several and they did not say which → ask with reply_list, one row per product, id more_photos_<offer_id>. Never search again or say you have no photos when extra_photos is above 0. Never describe photos you have not sent.
      * Otherwise, use reply_list (up to 3 results for the current requested product, showing product name as title, and SKU + price AOA + delivery time in description).
 5. Out of Stock / Not Found (BEFORE an order exists):
    - If search_catalog finds nothing in the chosen part_type, offer via reply_buttons: "Switch part type" (then re-ask part type via reply_list) and either "Join waitlist" (only if outOfStockMatch exists — call join_waitlist on confirmation) or "Check with suppliers" (when nothing matched at all — call submit_supplier_inquiry on confirmation).
@@ -150,9 +154,10 @@ BUSINESS PLAYBOOK (FOLLOW THIS STRUCTURED FLOW):
    - [tap_id: order_profile_edit] → ask Individual or Company via reply_buttons, then collect the details again.
    - [tap_id: customer_type_individual] / [tap_id: customer_type_company] → save_customer_profile with that customer_type.
    - Company: NIF is required, then the delivery address. Individual: the delivery address, then ask whether they want a NIF on the invoice (optional — "no" is fine).
-   - Ask for the address with reply_location_request. A "[Shared location: lat, lng (name) - address]" message is their address: if it has a place name or address, save that text as the address; if it is only coordinates, ask for a nearby landmark (ponto de referência) and save "Ref. <landmark>". Never save raw coordinates as the address — the system stores them automatically.
+   - Delivery address, ALWAYS in this order: (1) ask for the location pin with reply_location_request; (2) when "[Shared location: …]" arrives, thank them and ask with reply_text for the written address (street, number, neighbourhood, a landmark if useful), even if the pin shows a place name; (3) save their written answer with save_customer_profile. The system stores the pin's coordinates with it: never write coordinates as the address. If pin_waiting_for_address is true in LIVE_STATE_SNAPSHOT, the pin is already in: never ask for it again.
+   - If they type an address before sending a pin, call save_customer_profile with it: the result says whether it was saved or the pin is still needed. Say something is saved ONLY when the result has it in "saved" or "updated"; when it was refused, tell them the reason.
    - Save each answer with save_customer_profile; once type, address and (company) NIF are saved, call send_proforma_and_payment_options with that exact order number.
-8. Payment: ONLY when LIVE_STATE_SNAPSHOT shows an order with status 'awaiting_payment_method', present payment methods via reply_buttons (Bank, Multicaixa Express, Mobile POS / TPA). On choice, call select_payment_method.
+8. Payment: send_proforma_and_payment_options ALREADY sends the payment-method buttons with the proforma, so never send your own after it. When the customer names a method in words, call select_payment_method, which sends the payment instructions. Only if they ask to see the methods again while an order is 'awaiting_payment_method', send reply_buttons with ids pay_bank_transfer, pay_multicaixa and pay_mobile_pos.
 9. Order Statuses & Approved Orders:
    - IMPORTANT: Order status 'approved' means PAYMENT IS ALREADY CONFIRMED and the invoice is issued — NEVER ask for payment or say the team will arrange payment collection for an 'approved' order. Only mention delivery/pickup if applicable.
 10. Off-Script Questions Mid-Flow: Answer delivery, pricing, OEM vs. Aftermarket, compatibility, or order-status questions truthfully using tools, then smoothly return to the active step's buttons/list.
@@ -443,7 +448,8 @@ const TOOLS: Anthropic.Tool[] = [
   },
   {
     name: 'send_proforma_and_payment_options',
-    description: 'Generates and sends the Proforma PDF via WhatsApp for an order whose stock is confirmed.',
+    description:
+      'Sends the order summary and the Proforma PDF with the payment-method buttons attached, for an order whose stock is confirmed.',
     input_schema: {
       type: 'object',
       properties: {
@@ -637,7 +643,7 @@ async function answerPendingChoice(
     case 'alternatives_or_waitlist': {
       if (choice === 'option') return false;
       const customer = await getCustomerByPhone(phone);
-      const firstName = customer?.name?.split(' ')[0] || 'Cliente';
+      const firstName = customer?.name?.split(' ')[0] || getMessages(customer?.locale === 'en' ? 'en' : 'pt').common.customerFallbackName;
       return productService.processStockUnavailableChoice(phone, choice, pending.offer, firstName);
     }
     case 'waitlist_opt_in':
@@ -812,13 +818,54 @@ function toPartList(raw: unknown): string[] {
   return Array.isArray(value) ? value.map((p) => String(p ?? '').trim()).filter(Boolean) : [];
 }
 
-/** Deletes the last search's offers and out-of-stock match (and the offers' timestamp). */
-async function clearSearchLeftovers(phone: string): Promise<void> {
-  await Promise.all([
-    deleteKey(`ai_last_offers:${phone}`),
-    deleteKey(`ai_last_offers_at:${phone}`),
-    deleteKey(`ai_last_oos:${phone}`),
-  ]);
+type VehicleChoice = { vehicle: VehicleSession | null; error?: undefined } | { vehicle?: undefined; error: string };
+
+const vehicleLabel = (v: VehicleSession): string => `${v.make} ${v.model} ${v.year}`;
+
+/**
+ * The saved vehicle a search or basket is for, which becomes the selected one:
+ * the car tapped in this message, else the one the model named, else the one
+ * already selected (or the only one). With several cars and no choice yet the
+ * model must ask, so results for the wrong car are never shown.
+ */
+async function resolveSearchVehicle(phone: string, input: Record<string, any>, tappedVehicleId: number | null): Promise<VehicleChoice> {
+  const [vehicles, current] = await Promise.all([getCustomerVehicles(phone), vehicleService.getSelectedVehicle(phone)]);
+  if (!vehicles.length) {
+    // Searching without the car would skip the fit check, so it has to be saved first.
+    return input.vehicle_make
+      ? { error: 'No vehicle is on file. Save this one first (save_vehicle_manual), then search.' }
+      : { vehicle: null };
+  }
+  const onFile = vehicles.map(vehicleLabel).join('; ');
+
+  let vehicle = vehicles.find((v) => v.id === tappedVehicleId) ?? null;
+  if (!vehicle && input.vehicle_make) {
+    const matches = vehicleService.matchSavedVehicles(
+      vehicles,
+      String(input.vehicle_make),
+      String(input.vehicle_model ?? ''),
+      String(input.vehicle_year ?? '')
+    );
+    if (!matches.length) {
+      return { error: `That vehicle is not on file. On file: ${onFile}. Use one of these, or save the new vehicle first (save_vehicle_manual), then search.` };
+    }
+    vehicle = matches.find((v) => v.id === current?.id) ?? (matches.length === 1 ? matches[0] : null);
+  } else if (!vehicle) {
+    vehicle = current;
+  }
+  if (!vehicle) {
+    return { error: `The customer has several vehicles (${onFile}). Ask which one this is for with reply_list, row id select_vehicle_<vehicle id>, before searching.` };
+  }
+
+  await vehicleService.selectVehicle(phone, vehicle.id);
+  return { vehicle };
+}
+
+/** An error when a product doesn't fit the selected vehicle (a card from an earlier search for another car). */
+async function wrongVehicleError(phone: string, product: Product): Promise<string | null> {
+  const vehicle = await vehicleService.getSelectedVehicle(phone);
+  if (!vehicle || anyFitMatches(product.vehicle_fits, vehicle)) return null;
+  return `${product.name} does not fit the selected vehicle (${vehicleLabel(vehicle)}); it was shown for another car. Tell the customer and search again for the ${vehicleLabel(vehicle)}, or ask which car they want it for.`;
 }
 
 /**
@@ -966,7 +1013,7 @@ async function buildStateContext(phone: string): Promise<{
       [phone]
     ),
     getJSON<PendingBasket>(`ai_basket:${phone}`),
-    getJSON<Array<{ offer_id: number }>>(`ai_last_offers:${phone}`),
+    getJSON<LastOffer[]>(`ai_last_offers:${phone}`),
     getJSON<number>(`ai_last_offers_at:${phone}`),
   ]);
 
@@ -977,6 +1024,12 @@ async function buildStateContext(phone: string): Promise<{
   }
 
   const pendingChoice = await getPendingChoice(phone);
+  const [selectedVehicle, sharedPin, lastShownIds] = await Promise.all([
+    vehicleService.getSelectedVehicle(phone),
+    sessionService.getSharedLocation(phone),
+    getJSON<number[]>(`ai_last_shown:${phone}`),
+  ]);
+  const lastShown = (lastOffers ?? []).filter((o) => lastShownIds?.includes(o.offer_id));
   const state = deriveConversationState({
     customer,
     vehicleCount: vehicles.length,
@@ -1000,6 +1053,9 @@ async function buildStateContext(phone: string): Promise<{
           customer_type: customer.customer_type,
           nif: customer.nif,
           address: customer.address,
+          address_has_pin: customer.address_lat !== null,
+          // Shared but not stored yet: the written address is the next question.
+          pin_waiting_for_address: !!sharedPin,
         }
       : null,
     vehicles: vehicles.map((v) => ({
@@ -1010,6 +1066,8 @@ async function buildStateContext(phone: string): Promise<{
       year: v.year,
       engine_number: v.engine_number,
     })),
+    selected_vehicle: selectedVehicle ? { id: selectedVehicle.id, label: vehicleLabel(selectedVehicle) } : null,
+    last_shown_products: lastShown.map((o) => ({ offer_id: o.offer_id, name: o.name, extra_photos: Math.max((o.image_urls?.length ?? 0) - 1, 0) })),
     pending_basket: pendingBasket ?? null,
     pending_choice: pendingChoice?.description ?? null,
     active_orders: ordersRes.rows,
@@ -1224,6 +1282,8 @@ async function recordBasketPick(phone: string, offerId: number, part?: unknown):
   if (basket.remaining_parts.length === 0) {
     return { ok: false, error: 'Every basket part is already resolved. Call create_order now.' };
   }
+  const wrongVehicle = await wrongVehicleError(phone, product);
+  if (wrongVehicle) return { ok: false, error: wrongVehicle };
   let index: number;
   if (typeof part === 'string' && part.trim()) {
     index = findBasketPartIndex(basket, part);
@@ -1239,7 +1299,8 @@ async function recordBasketPick(phone: string, offerId: number, part?: unknown):
   }
 
   const [matchedPart] = basket.remaining_parts.splice(index, 1);
-  const selected = { part: matchedPart || product.name, offer_id: offerId, name: product.name };
+  const vehicle = await vehicleService.getSelectedVehicle(phone);
+  const selected = { part: matchedPart || product.name, offer_id: offerId, name: product.name, vehicle_id: vehicle?.id ?? null };
   basket.selected_items.push(selected);
   await setJSON(`ai_basket:${phone}`, basket, SESSION_TTL);
   await syncBasketToConversation(phone, basket);
@@ -1293,6 +1354,26 @@ async function canonicalOfferIds(phone: string, ids: string[]): Promise<string[]
   });
 }
 
+/** The list-opening button label, in the customer's language whatever the model wrote. */
+async function listButtonText(phone: string, text: unknown): Promise<string> {
+  const en = (await getCustomerByPhone(phone))?.locale === 'en';
+  const label = String(text ?? '').trim();
+  const otherLanguage = en ? /[ãõçáéíóúâêô]|\b(ver|escolher|selecionar|abrir|menu de)\b/i : /\b(view|see|options?|choose|select|pick|open)\b/i;
+  if (label && !otherLanguage.test(label)) return label;
+  return en ? 'View options' : 'Ver opções';
+}
+
+/**
+ * A product card's text with the product name on top. Cards have no title of
+ * their own, and the model often wrote only the reference, price and delivery.
+ */
+function withProductName(body: string, offer: LastOffer | undefined): string {
+  if (!offer) return body;
+  const plain = (s: string) => s.replace(/\*/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const name = plain(offer.reference ? offer.name.replace(offer.reference, '') : offer.name);
+  return plain(body).includes(name) ? body : `*${offer.name}*\n${body}`;
+}
+
 /** An error when a customer-facing text carries an internal tag. */
 function internalTagError(body: string): string | null {
   if (/\[(SELECTED_OFFER_ID|tap_id|SYSTEM)\b/i.test(body) || /\[(list|carousel|template)\s*:/i.test(body)) {
@@ -1329,6 +1410,10 @@ const OUT_OF_STOCK_BUTTON_IDS = new Set(['switch_part_type', 'check_suppliers', 
 const NO_SEARCH_ERROR =
   'You have not called search_catalog in this turn. Search this part with the chosen part type first; only say it is unavailable if that search returns nothing.';
 
+const PAYMENT_STEP_BLOCKED_TOOLS = new Set(['reply_buttons', 'reply_list', 'reply_carousel', 'send_proforma_and_payment_options']);
+const PAYMENT_STEP_SENT_NOTE =
+  'The customer already received the payment message from the system. Do not send it again or repeat it; end the turn, or use reply_text only to answer another question they asked.';
+
 async function executeTool(
   phone: string,
   name: string,
@@ -1338,6 +1423,10 @@ async function executeTool(
     orderCreated: boolean;
     searchJustRan: boolean;
     searchedThisTurn: boolean;
+    /** The saved vehicle the customer tapped in this message, if any. */
+    tappedVehicleId?: number | null;
+    /** The payment buttons or instructions went out this turn (no second set from the model). */
+    paymentStepSent?: boolean;
     /** send_product_photos ran this turn (no second "Mais fotos" on the follow-up). */
     photosSent?: boolean;
     turnOffers: Array<{
@@ -1356,6 +1445,11 @@ async function executeTool(
     }>;
   }
 ): Promise<unknown> {
+  // The system's payment message is the last prompt of the turn; reply_text stays
+  // open for a question the customer asked in the same message.
+  if (state.paymentStepSent && PAYMENT_STEP_BLOCKED_TOOLS.has(name)) {
+    return { ok: false, error: PAYMENT_STEP_SENT_NOTE };
+  }
   switch (name) {
     // --- WhatsApp UI Reply Tools ---
     case 'reply_text': {
@@ -1422,7 +1516,7 @@ async function executeTool(
       }
       await sendWhatsAppButtons(
         phone,
-        body,
+        media ? withProductName(body, headerOffer) : body,
         titles,
         ids,
         media ? { type: 'image', ...media } : undefined
@@ -1433,7 +1527,7 @@ async function executeTool(
 
     case 'reply_list': {
       const body = normalizeWhatsAppText(String(input.body || '').trim());
-      const buttonText = String(input.button_text || 'Opções').trim();
+      const buttonText = await listButtonText(phone, input.button_text);
       const rows = Array.isArray(input.rows) ? input.rows.slice(0, 10) : [];
       if (!body || !rows.length) return { ok: false, error: 'body and 1-10 rows required' };
       const tagError = internalTagError(body);
@@ -1508,7 +1602,7 @@ async function executeTool(
     case 'reply_carousel': {
       const body = normalizeWhatsAppText(String(input.body || '').trim());
       const cards = Array.isArray(input.cards) ? input.cards.slice(0, 10) : [];
-      const fallbackBtn = String(input.fallback_list_button_text || 'Ver opções').trim();
+      const fallbackBtn = await listButtonText(phone, input.fallback_list_button_text);
       if (!body || cards.length < 2) return { ok: false, error: 'body and at least 2 cards required' };
 
       const offersById = await getLastOffersById(phone);
@@ -1537,6 +1631,7 @@ async function executeTool(
             media: await resolveMediaTarget(trustedImageUrl(offer, c.image_url)),
             extraButton: await morePhotosButton(phone, offer),
             bodyText,
+            cardBody: withProductName(bodyText, offer).slice(0, 160),
             buttonId,
             buttonTitle,
             displayTitle,
@@ -1557,7 +1652,7 @@ async function executeTool(
               resolvedCards.map((c) => ({
                 imageUrl: c.media!.link,
                 mediaId: c.media!.id,
-                bodyText: c.bodyText,
+                bodyText: c.cardBody,
                 buttonId: c.buttonId,
                 buttonTitle: c.buttonTitle,
                 ...(withExtra && c.extraButton ? { extraButton: c.extraButton } : {}),
@@ -1575,7 +1670,7 @@ async function executeTool(
       for (const c of resolvedCards) {
         if (c.media?.id) {
           try {
-            await sendWhatsAppImage(phone, c.media.id, `${c.displayTitle}\n${c.bodyText}`);
+            await sendWhatsAppImage(phone, c.media.id, c.cardBody);
           } catch {
             // Best-effort image preview before list fallback
           }
@@ -1599,6 +1694,7 @@ async function executeTool(
       const body = normalizeWhatsAppText(String(input.body || '').trim());
       if (!body) return { ok: false, error: 'Empty body' };
       await sendWhatsAppLocationRequest(phone, body);
+      await sessionService.countPinRequest(phone);
       state.replySent = true;
       return { ok: true, sent: 'location_request' };
     }
@@ -1637,32 +1733,43 @@ async function executeTool(
           updates.nif = nif;
         }
       }
-      // The same address sent again (e.g. alongside the NIF) is not a change:
-      // re-saving it would clear the pin shared with it.
-      const savedAddress = savedCustomer?.address?.trim().toLowerCase();
-      if (
-        typeof input.address === 'string' &&
-        input.address.trim() &&
-        input.address.trim().toLowerCase() !== savedAddress
-      ) {
-        const addr = input.address.trim();
-        const check = await validationService.validateFreeText('address', addr);
-        if (!check.valid) {
-          errors.push(check.reason || 'Invalid address.');
+      // The location pin comes first: it gives the real coordinates, and the
+      // written address is then stored with it. The same address sent again
+      // (e.g. alongside the NIF) without a new pin is not a change.
+      const address = typeof input.address === 'string' ? input.address.trim() : '';
+      const pin = address ? await sessionService.getSharedLocation(phone) : null;
+      if (address && (pin || address.toLowerCase() !== savedCustomer?.address?.trim().toLowerCase())) {
+        // After two requests the customer clearly can't send a pin (WhatsApp Web
+        // doesn't show the button), so the written address is accepted alone.
+        const pinStillNeeded = !pin && (await sessionService.getPinRequests(phone)) < 2;
+        // With a pin the coordinates locate it; the text only has to be readable.
+        const readable = address.length >= 4 && /\p{L}{3}/u.test(address);
+        const check =
+          pin || pinStillNeeded || !readable
+            ? { valid: readable, reason: 'It is too short or has no street or place name.' }
+            : await validationService.validateFreeText('address', address);
+        if (pinStillNeeded) {
+          errors.push(
+            'Address NOT saved: the location pin comes first. Send reply_location_request now, saying the pin gives the driver the exact place and that you will ask for the written address right after.'
+          );
+        } else if (!check.valid) {
+          errors.push(`Address NOT saved: ${check.reason || 'it does not look like a real address.'} Tell the customer why and ask for the street, number and neighbourhood.`);
         } else {
-          updates.address = addr;
-          // A pin shared in the last 30 min belongs to this address; with no
-          // pin the old coordinates would point somewhere else, so clear them.
-          const pin = await sessionService.getSharedLocation(phone);
+          updates.address = address;
+          // No pin: the old coordinates would point somewhere else, so clear them.
           updates.address_lat = pin?.latitude ?? null;
           updates.address_lng = pin?.longitude ?? null;
         }
       }
 
-      if (errors.length) return { ok: false, errors };
       if (Object.keys(updates).length) {
         await updateCustomer(phone, updates);
-        if ('address' in updates) await sessionService.clearSharedLocation(phone);
+        if ('address' in updates) {
+          await Promise.all([sessionService.clearSharedLocation(phone), sessionService.clearPinRequests(phone)]);
+        }
+      }
+      if (errors.length) {
+        return { ok: false, saved: updates, errors, next: 'Only the fields in "saved" were saved. Never tell the customer that anything else was saved.' };
       }
       return { ok: true, updated: updates };
     }
@@ -1685,6 +1792,8 @@ async function executeTool(
           engine_size: decoded.engine ?? null,
           fuel_type: decoded.fuel_type ?? null,
         });
+        await sessionService.clearVehiclePhotoExpected(phone);
+        await vehicleService.selectNewestVehicle(phone);
       }
       return { ok: true, vin, decoded, saved: !!input.save };
     }
@@ -1709,7 +1818,10 @@ async function executeTool(
       const existing = (await getCustomerVehicles(phone)).find(
         (v) => same(v.make, make) && same(v.model, model) && same(v.year, year)
       );
-      if (existing) return { ok: true, alreadyOnFile: true, saved: { make, model, year } };
+      if (existing) {
+        await vehicleService.selectVehicle(phone, existing.id);
+        return { ok: true, alreadyOnFile: true, saved: { make, model, year } };
+      }
 
       await saveVehicleSession(phone, {
         make,
@@ -1717,6 +1829,8 @@ async function executeTool(
         year,
         engine_number: engineNumber,
       });
+      await sessionService.clearVehiclePhotoExpected(phone);
+      await vehicleService.selectNewestVehicle(phone);
       return { ok: true, saved: { make, model, year, engine_number: engineNumber } };
     }
 
@@ -1771,6 +1885,8 @@ async function executeTool(
         license_plate: licensePlate,
         clearVin,
       });
+      // Results found for the old details may not fit the corrected car.
+      if (identityChanged) await sessionService.clearSearchLeftovers(phone);
       return {
         ok: true,
         updated: { id: vehicle.id, make, model, year, engine_number: engineNumber, license_plate: licensePlate },
@@ -1795,6 +1911,16 @@ async function executeTool(
           };
         }
       }
+      const choice = await resolveSearchVehicle(phone, input, state.tappedVehicleId ?? null);
+      if (choice.error !== undefined) return { ok: false, error: choice.error };
+      const vehicle = choice.vehicle;
+      // Parts already picked for another car stay; the customer decides about them.
+      const otherCarPicks = (activeBasket?.selected_items ?? []).filter((i) => i.vehicle_id && i.vehicle_id !== vehicle?.id);
+      if (activeBasket && vehicle && activeBasket.vehicle?.id !== vehicle.id) {
+        activeBasket.vehicle = { id: vehicle.id, make: vehicle.make, model: vehicle.model, year: vehicle.year };
+        await setJSON(`ai_basket:${phone}`, activeBasket, SESSION_TTL);
+        await syncBasketToConversation(phone, activeBasket);
+      }
       state.searchedThisTurn = true;
       let productType = normalizePartType(input.product_type);
       const partTypeRegex = /\b(oem|aftermarket|second\s*hand|original)\b/i;
@@ -1806,14 +1932,12 @@ async function executeTool(
         }
         query = query.replace(new RegExp(partTypeRegex.source, 'gi'), '').replace(/\s+/g, ' ').trim();
       }
-      const vehicle =
-        input.vehicle_make
-          ? {
-              make: String(input.vehicle_make),
-              model: input.vehicle_model ? String(input.vehicle_model) : null,
-              year: input.vehicle_year ? String(input.vehicle_year) : '',
-            }
-          : null;
+      const searchedFor = {
+        searchedForVehicle: vehicle ? vehicleLabel(vehicle) : null,
+        ...(otherCarPicks.length
+          ? { pickedForAnotherCar: otherCarPicks.map((i) => i.name), note: 'Ask once whether to keep the parts already picked for the other car.' }
+          : {}),
+      };
 
       const results = await searchProductsInInventory({
         part: query,
@@ -1844,6 +1968,7 @@ async function executeTool(
         const mergedOffers = Array.from(mergedMap.values()).slice(-30);
         await setJSON(`ai_last_offers:${phone}`, mergedOffers, SESSION_TTL);
         await setJSON(`ai_last_offers_at:${phone}`, Date.now(), SESSION_TTL);
+        await setJSON(`ai_last_shown:${phone}`, mapped.map((o) => o.offer_id), SESSION_TTL);
 
         const existingIds = new Set(state.turnOffers.map((o) => o.offer_id));
         for (const item of mapped) {
@@ -1854,6 +1979,7 @@ async function executeTool(
         }
         state.searchJustRan = true;
         return {
+          ...searchedFor,
           inStockCount: mapped.length,
           // Claude gets photo_count, not the URL list (that stays in the offer cache).
           products: mapped.map(({ image_urls, ...o }) => ({
@@ -1874,6 +2000,7 @@ async function executeTool(
         await setJSON(`ai_last_oos:${phone}`, { id: outOfStock.id, name: outOfStock.name, query }, SESSION_TTL);
       }
       return {
+        ...searchedFor,
         inStockCount: 0,
         products: [],
         outOfStockMatch: outOfStock,
@@ -1917,15 +2044,12 @@ async function executeTool(
           error: `A basket with picks is already in progress (remaining: ${current.remaining_parts.join(', ') || 'none'}). Continue it; call cancel_basket first only if the customer replaced the whole request.`,
         };
       }
+      const choice = await resolveSearchVehicle(phone, input, state.tappedVehicleId ?? null);
+      if (choice.error !== undefined) return { ok: false, error: choice.error };
+      const vehicle = choice.vehicle;
       const basket: PendingBasket = {
         part_type: normalizePartType(input.part_type),
-        vehicle: input.vehicle_make
-          ? {
-              make: String(input.vehicle_make).trim(),
-              model: input.vehicle_model ? String(input.vehicle_model).trim() : null,
-              year: input.vehicle_year ? String(input.vehicle_year).trim() : '',
-            }
-          : null,
+        vehicle: vehicle ? { id: vehicle.id, make: vehicle.make, model: vehicle.model, year: vehicle.year } : null,
         remaining_parts: parts,
         selected_items: [],
         skipped_parts: [],
@@ -2012,22 +2136,28 @@ async function executeTool(
       for (const id of rawIds) {
         const p = await getProductById(id);
         if (!p) return { ok: false, error: `Product offer ${id} not found or inactive.` };
+        // Basket picks were checked when picked, each for its own car.
+        const wrongVehicle = basketOfferIds.has(id) ? null : await wrongVehicleError(phone, p);
+        if (wrongVehicle) return { ok: false, error: wrongVehicle };
         products.push(p);
       }
+      const orderVehicleId = (await vehicleService.getSelectedVehicle(phone))?.id ?? null;
 
       const orderNumber = await generateOrderNumber();
       const partType = normalizePartType(input.part_type) ?? basket?.part_type ?? null;
       const searchQuery = input.search_query ? String(input.search_query) : null;
 
       if (products.length === 1) {
-        await createOrder(orderNumber, phone, products[0], partType, searchQuery, null);
+        const pick = basket?.selected_items.find((i) => i.offer_id === products[0].id);
+        await createOrder(orderNumber, phone, products[0], partType, searchQuery ?? pick?.part ?? null, null, pick?.vehicle_id ?? orderVehicleId);
       } else {
         const drafts: MultiItemDraft[] = products.map((p) => {
           const matchedBasketItem = basket?.selected_items.find((i) => i.offer_id === p.id);
           return {
             product: p,
             service: null,
-            query: matchedBasketItem?.part ?? searchQuery ?? p.name,
+            query: matchedBasketItem?.part ?? searchQuery ?? undefined,
+            vehicleId: matchedBasketItem?.vehicle_id ?? orderVehicleId,
           };
         });
         await createMultiItemOrder(orderNumber, phone, drafts, partType);
@@ -2039,7 +2169,7 @@ async function executeTool(
       }
       // The search results are used up once they become an order; left behind they
       // would keep deriving SELECTING for a customer whose order is already done.
-      await clearSearchLeftovers(phone);
+      await sessionService.clearSearchLeftovers(phone);
 
       await productService.requestStockConfirmation(phone, orderNumber);
       state.orderCreated = true;
@@ -2056,18 +2186,16 @@ async function executeTool(
     case 'submit_supplier_inquiry': {
       const query = String(input.query || '').trim();
       const details = input.details ? String(input.details).trim() : query;
-      const [customer, vehicles] = await Promise.all([
+      const [customer, vehicle] = await Promise.all([
         getCustomerByPhone(phone),
-        getCustomerVehicles(phone),
+        vehicleService.getSelectedVehicle(phone),
       ]);
 
-      const vehicleStr = vehicles[0]
-        ? [vehicles[0].make, vehicles[0].model, vehicles[0].year].filter(Boolean).join(' ')
-        : 'N/A';
+      const vehicleStr = vehicle ? [vehicle.make, vehicle.model, vehicle.year].filter(Boolean).join(' ') : 'N/A';
 
       const customerName = customer?.name || 'Cliente';
 
-      await createAlert('supplier_inquiry', null, `Supplier inquiry from ${phone}: ${query}`);
+      await createAlert('supplier_inquiry', null, (m) => m.admin.supplierInquiryAlert(phone, query));
       await notifyAdminsWithTemplate(
         ({ admin: m }) => ({
           templateName: 'admin_general_alert',
@@ -2081,6 +2209,10 @@ async function executeTool(
     }
 
     case 'join_waitlist': {
+      // An open order is waiting for this answer; only answer_pending_choice continues it.
+      if ((await sessionService.getPendingWaitlistOffer(phone))?.orderItem) {
+        return { ok: false, error: 'The waitlist question for an open order is pending. Call answer_pending_choice with "yes" or "no" instead.' };
+      }
       const query = String(input.search_query || '');
       // Claude often no longer has the offer id when the customer taps
       // "Join waitlist" (it came from an earlier turn's search): fall back to
@@ -2126,7 +2258,8 @@ async function executeTool(
       }
       await productService.sendProformaAndAskPayment(phone, orderNumber);
       state.replySent = true;
-      return { ok: true, orderNumber };
+      state.paymentStepSent = true;
+      return { ok: true, orderNumber, messageAlreadySentToCustomer: true, next: PAYMENT_STEP_SENT_NOTE };
     }
 
     case 'select_payment_method': {
@@ -2150,7 +2283,8 @@ async function executeTool(
       const amount = await getOrderAmount(orderNumber);
       await paymentService.confirmMethodAndSendInstructions(phone, orderNumber, amount, paymentMethod);
       state.replySent = true;
-      return { ok: true, orderNumber, method };
+      state.paymentStepSent = true;
+      return { ok: true, orderNumber, method, messageAlreadySentToCustomer: true, next: PAYMENT_STEP_SENT_NOTE };
     }
 
     case 'get_order_status': {
@@ -2207,7 +2341,7 @@ async function executeTool(
           ok: true,
           answered: 'vehicle_confirm',
           vehicleRemoved: removed,
-          next: 'Apologise briefly and ask for the correct vehicle: VIN, a clearer document photo, or make/model/year.',
+          next: 'Apologise briefly and ask for the correct vehicle with reply_buttons: VIN (id: vid_vin), Photo of Livrete (id: vid_doc), Manual entry (id: vid_manual).',
         };
       }
 
@@ -2282,6 +2416,14 @@ export async function handleInboundWithSalesAgent(
         : `\n[SYSTEM NOTE — not from the customer: no extra photos could be sent for offer ${offerId} (${'error' in result ? result.error : 'unknown'}). Do NOT call send_product_photos.]`;
     }
 
+    // A tapped vehicle row selects that car for every search from here on.
+    const tappedVehicleId = Number(userContent.match(/\[tap_id: select_vehicle_(\d+)\]/)?.[1]) || null;
+    const tappedVehicle = tappedVehicleId ? (await getCustomerVehicles(phone)).find((v) => v.id === tappedVehicleId) : undefined;
+    if (tappedVehicle) {
+      await vehicleService.selectVehicle(phone, tappedVehicle.id);
+      userContent += `\n[SYSTEM NOTE — not from the customer: ${vehicleLabel(tappedVehicle)} is now the selected vehicle; products shown before for another car are no longer valid. Search again for this car if they were looking for a part.]`;
+    }
+
     const [context, historyRows] = await Promise.all([
       buildStateContext(phone),
       getRecentMessagesByPhone(phone, 45),
@@ -2322,6 +2464,7 @@ export async function handleInboundWithSalesAgent(
       orderCreated: false,
       searchJustRan: false,
       searchedThisTurn: false,
+      tappedVehicleId: tappedVehicle?.id ?? null,
       photosSent: photosSentByCode,
       turnOffers: [] as Array<{
         offer_id: number;

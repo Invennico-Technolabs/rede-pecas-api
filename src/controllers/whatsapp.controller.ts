@@ -9,7 +9,7 @@ import * as orderProfileService from '../services/orderProfile.service.js';
 import * as orderStatusService from '../services/orderStatus.service.js';
 import * as paymentService from '../services/payment.service.js';
 import * as sessionService from '../services/session.service.js';
-import { sendReply } from '../services/reply.service.js';
+import { sendReply, sendReplyButtons } from '../services/reply.service.js';
 import { sendTypingIndicator, notifyAdminsWithTemplate } from '../services/whatsapp.service.js';
 import { getAdminByPhone } from '../models/adminUser.model.js';
 import { config } from '../config/config.js';
@@ -198,6 +198,16 @@ async function processMessageFlow(
     return;
   }
 
+  // Ways to add a vehicle: the photo option is handled in code, since only then
+  // is a photo read as a vehicle document. VIN and manual go on to the agent.
+  if (choiceTapId === vehicleService.VEHICLE_PHOTO_ID) {
+    await vehicleService.askForVehiclePhoto(phone);
+    return;
+  }
+  if (choiceTapId === vehicleService.VEHICLE_VIN_ID || choiceTapId === vehicleService.VEHICLE_MANUAL_ID) {
+    await sessionService.clearVehiclePhotoExpected(phone);
+  }
+
   // "✅ Yes, use this" on the saved delivery details → summary, proforma and
   // payment question straight away; then the payment-method buttons. Both in code.
   if (buttonReplyId === 'order_profile_use_saved' && (await productService.handleUseSavedProfileTap(phone))) {
@@ -220,13 +230,15 @@ async function processMessageFlow(
   }
 
   if ((mediaType === 'image' || mediaType === 'document') && mediaId) {
-    const awaitingProof = await paymentService.getPostPaymentOrder(phone);
-    if (awaitingProof && awaitingProof.status === 'awaiting_payment_proof') {
-      const firstName = customer.name?.split(' ')[0] || 'Cliente';
-      await paymentService.processPaymentProof(phone, mediaId, mediaType, firstName);
+    // A vehicle document only when the customer chose the photo option.
+    if (await sessionService.isVehiclePhotoExpected(phone)) {
+      await vehicleService.processVehicleDocument(phone, mediaId);
       return;
     }
-    await vehicleService.processVehicleDocument(phone, mediaId);
+    const firstName = customer.name?.split(' ')[0] || messages.common.customerFallbackName;
+    if (await paymentService.handlePaymentProofMedia(phone, mediaId, mediaType, firstName)) return;
+    logger.info(`[MEDIA] Unrequested ${mediaType} from ${phone}: no vehicle photo or payment proof expected`);
+    await sendReplyButtons(phone, messages.common.unexpectedFile(), messages.common.unexpectedFileButtons, ['add_vehicle']);
     return;
   }
 

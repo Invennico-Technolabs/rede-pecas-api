@@ -129,5 +129,5 @@ export async function switchLanguage(phone: string, customer: Customer): Promise
     await sendWelcome(phone);
     return;
   }
-  await sendMainMenu(phone, customer.name?.split(' ')[0] || 'Cliente');
+  await sendMainMenu(phone, customer.name?.split(' ')[0] || getMessages(next).common.customerFallbackName);
 }

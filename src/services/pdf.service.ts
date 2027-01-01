@@ -14,7 +14,7 @@ import { db } from '../config/db.js';
  */
 function formatDate(date: Date): string {
   const d = new Date(date);
-  return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
+  return `${String(d.getUTCDate()).padStart(2, '0')}/${String(d.getUTCMonth() + 1).padStart(2, '0')}/${d.getUTCFullYear()}`;
 }
 
 /**
@@ -22,7 +22,7 @@ function formatDate(date: Date): string {
  */
 function addDays(date: Date, days: number): Date {
   const d = new Date(date);
-  d.setDate(d.getDate() + days);
+  d.setUTCDate(d.getUTCDate() + days);
   return d;
 }
 
@@ -405,7 +405,7 @@ export async function generateInvoicePDF(
     doc.fontSize(16).fillColor('#2E7D32').font('Helvetica-Bold')
       .text(mc.title, 300, 50, { align: 'right', width: 245 });
     doc.fontSize(10).fillColor('#555555').font('Helvetica')
-      .text(mc.numberLabel(`FA-${new Date().getFullYear()}/${order.number.split('-').pop()}`), 300, 74, { align: 'right', width: 245 })
+      .text(mc.numberLabel(`FA-${new Date().getUTCFullYear()}/${order.number.split('-').pop()}`), 300, 74, { align: 'right', width: 245 })
       .text(mc.dateLabel(formatDate(new Date())), 300, 88, { align: 'right', width: 245 });
 
     doc.moveTo(50, 145).lineTo(545, 145).strokeColor('#2E7D32').lineWidth(2).stroke();
